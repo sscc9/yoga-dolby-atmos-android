@@ -22,6 +22,7 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:excludeFromRecents="true"
             android:launchMode="singleTop"
             android:theme="@style/Theme.YogaDolbyAtmos">
             <intent-filter>

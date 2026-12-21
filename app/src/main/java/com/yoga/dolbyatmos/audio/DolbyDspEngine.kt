@@ -11,33 +11,30 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.AudioPlaybackConfiguration
 import android.media.audiofx.DynamicsProcessing
-import android.media.audiofx.Virtualizer
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import androidx.core.content.ContextCompat
+import androidx.core.os.HandlerCompat
 import com.yoga.dolbyatmos.data.DolbyRepository
-import com.yoga.dolbyatmos.model.ActiveEndpoint
 import com.yoga.dolbyatmos.model.DolbyUiState
-import com.yoga.dolbyatmos.model.EndpointOverride
 import com.yoga.dolbyatmos.model.IosCoreAudioTuningData
-import com.yoga.dolbyatmos.model.SoundEngineMode
-import com.yoga.dolbyatmos.model.YogaDolbyTuningData
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
-import kotlin.math.max
 
-@Suppress("DEPRECATION")
 class DolbyDspEngine(context: Context) {
 
     companion object {
-        private const val TAG = "YogaDolbyDSP"
+        private const val TAG = "IosCoreAudioDSP"
         private const val GLOBAL_SESSION_ID = 0
         private const val EFFECT_PRIORITY = 1000
         private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
         private const val EXTRA_VOLUME_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE"
+        private const val SAFE_MUTE_ATTACH_GAIN_DB = -65.0f
+        private val HANDSHAKE_TOKEN = Any()
 
         private val PIID_REGEX = Regex("""\bpiid:(\d+)""")
         private val UID_REGEX = Regex("""\bu/pid:(\d+)/\d+""")
@@ -55,10 +52,10 @@ class DolbyDspEngine(context: Context) {
         val packageName: String
     )
 
-    private data class SessionEffects(
+    private class SessionEffects(
         val sessionId: Int,
-        val dp: DynamicsProcessing?,
-        val virtualizer: Virtualizer?
+        val dp: DynamicsProcessing,
+        @Volatile var warmingUp: Boolean = false
     )
 
     private val appContext = context.applicationContext
@@ -66,6 +63,13 @@ class DolbyDspEngine(context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private val sessionEffectsMap = ConcurrentHashMap<Int, SessionEffects>()
+
+    /**
+     * Tracks sessions that have already been observed in `state:started` and completed at least one
+     * live active-thread volume handshake. We NEVER pre-attach to a `state:paused` session before it
+     * starts playing, because Android 17 `AudioFlinger` skips `EffectChain::setVolume_l` on standby chains!
+     */
+    private val syncedActiveSessions: MutableSet<Int> = Collections.newSetFromMap(ConcurrentHashMap())
 
     @Volatile
     private var detectedHeadphone: Boolean = false
@@ -79,11 +83,20 @@ class DolbyDspEngine(context: Context) {
     @Volatile
     private var startedSessionIds: Set<Int> = emptySet()
 
+    @Volatile
+    private var pendingResyncOnNextStart: Boolean = false
+
+    @Volatile
+    private var handshakeRestoreVol: Int = -1
+
+    @Volatile
+    private var suppressVolumeCallback: Boolean = false
+
     private val uidPackageCache = ConcurrentHashMap<Int, String>()
     private val scanExecutor = Executors.newSingleThreadScheduledExecutor()
     private var followUpScanFuture: ScheduledFuture<*>? = null
 
-    private var lastAppliedYogaNonVolumeState: DolbyUiState? = null
+    private var lastAppliedDspState: DolbyUiState? = null
 
     private val playbackCallback = object : AudioManager.AudioPlaybackCallback() {
         override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
@@ -93,9 +106,13 @@ class DolbyDspEngine(context: Context) {
 
     private val volumeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            if (suppressVolumeCallback) return
             if (intent?.action != ACTION_VOLUME_CHANGED) return
             val streamType = intent.getIntExtra(EXTRA_VOLUME_STREAM_TYPE, -1)
             if (streamType == -1 || streamType == AudioManager.STREAM_MUSIC) {
+                if (startedSessionIds.isEmpty() && sessionEffectsMap.keys.any { it != GLOBAL_SESSION_ID }) {
+                    pendingResyncOnNextStart = true
+                }
                 syncCurrentMediaVolume()
             }
         }
@@ -131,6 +148,15 @@ class DolbyDspEngine(context: Context) {
     }
 
     fun stop() {
+        mainHandler.removeCallbacksAndMessages(null)
+        val restoreVol = handshakeRestoreVol
+        if (restoreVol >= 0) {
+            handshakeRestoreVol = -1
+            try {
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, restoreVol, 0)
+            } catch (_: Throwable) {
+            }
+        }
         try {
             audioManager.unregisterAudioDeviceCallback(deviceCallback)
         } catch (_: Exception) {
@@ -257,31 +283,63 @@ class DolbyDspEngine(context: Context) {
             }
         }
 
-        // Keep all actively playing sessions + up to 2 most recent paused sessions warm-attached
         val selectedMap = LinkedHashMap<Int, String>()
         val newStartedSet = LinkedHashSet<Int>()
         for (t in startedTracks.sortedByDescending { it.piid }) {
             selectedMap[t.sessionId] = t.packageName
             newStartedSet.add(t.sessionId)
+            syncedActiveSessions.add(t.sessionId)
         }
+
+        // CRITICAL ANTI-BLAST RULE FOR ANDROID 17:
+        // Only retain a paused session if it was ALREADY attached & synced while `started` in this lifecycle!
+        // Never attach fresh to a `state:paused` session while AudioOut_15 is in standby (`Active tracks: 0`).
         var pausedKept = 0
         for (t in pausedTracks.sortedByDescending { it.piid }) {
             if (t.sessionId in selectedMap) continue
-            if (pausedKept >= 2) break
+            if (t.sessionId !in syncedActiveSessions) continue
+            if (pausedKept >= 1) break
             selectedMap[t.sessionId] = t.packageName
             pausedKept++
         }
 
+        // Prune syncedActiveSessions that no longer exist in started or kept paused
+        syncedActiveSessions.retainAll(selectedMap.keys)
+
         val prevIdroid = idroidPlayingActive
         val prevStarted = startedSessionIds
+        val resumedFromPause = newStartedSet.any { it !in prevStarted && sessionEffectsMap.containsKey(it) }
+        val shouldResyncResumed = resumedFromPause && pendingResyncOnNextStart
+        if (newStartedSet.isNotEmpty()) {
+            pendingResyncOnNextStart = false
+        }
+
         idroidPlayingActive = foundIdroidStarted
         startedSessionIds = newStartedSet
 
         val sessionsChanged = DolbyRepository.updateDumpDetectedSessions(selectedMap)
-        if (sessionsChanged || prevIdroid != foundIdroidStarted || prevStarted != newStartedSet) {
+        if (sessionsChanged || prevIdroid != foundIdroidStarted || prevStarted != newStartedSet || shouldResyncResumed) {
             mainHandler.post {
-                lastAppliedYogaNonVolumeState = null
+                if (shouldResyncResumed) {
+                    armWarmupOnActiveAppSessions()
+                }
+                lastAppliedDspState = null
                 applyState(DolbyRepository.state.value)
+                if (shouldResyncResumed) {
+                    triggerAndroid17VolumeSyncHandshake()
+                }
+            }
+        }
+    }
+
+    private fun armWarmupOnActiveAppSessions() {
+        for (holder in sessionEffectsMap.values) {
+            if (holder.sessionId != GLOBAL_SESSION_ID) {
+                holder.warmingUp = true
+                try {
+                    holder.dp.setInputGainAllChannelsTo(SAFE_MUTE_ATTACH_GAIN_DB)
+                } catch (_: Throwable) {
+                }
             }
         }
     }
@@ -297,20 +355,26 @@ class DolbyDspEngine(context: Context) {
 
     fun onSessionOpened(sessionId: Int) {
         if (sessionId <= 0) return
-        applyState(DolbyRepository.state.value)
+        if (!hasDumpPermission()) {
+            applyState(DolbyRepository.state.value)
+        } else {
+            triggerPlaybackSessionScan(withFollowUp = true)
+        }
     }
 
     fun onSessionClosed(sessionId: Int) {
         if (sessionId <= 0) return
+        syncedActiveSessions.remove(sessionId)
         releaseSession(sessionId)
         applyState(DolbyRepository.state.value)
     }
 
     @Synchronized
     fun forceRebindAll() {
-        lastAppliedYogaNonVolumeState = null
+        lastAppliedDspState = null
         val nonPlayingIds = sessionEffectsMap.keys.filter { it !in startedSessionIds }
         for (sid in nonPlayingIds) {
+            syncedActiveSessions.remove(sid)
             releaseSession(sid)
         }
         refreshOutputDeviceStateOnly()
@@ -322,30 +386,32 @@ class DolbyDspEngine(context: Context) {
     @Synchronized
     fun applyState(state: DolbyUiState) {
         val dspRelevantState = state.copy(
-            mediaVolumeRatio = if (state.engineMode == SoundEngineMode.IOS_COREAUDIO) state.mediaVolumeRatio else 0f,
             activeSessionCount = 0,
             attachedSessionSummary = "",
             globalMixAttached = false,
             enhancedDumpEnabled = false
         )
-        val knownIds = DolbyRepository.activeSessions.value.keys.filter { it > 0 }
+        val dumpMode = hasDumpPermission()
+        val knownIds = DolbyRepository.activeSessions.value.keys.filter { sid ->
+            sid > 0 && (!dumpMode || sid in syncedActiveSessions)
+        }
         val shouldHaveGlobal = state.globalMixFallback && knownIds.isEmpty() && !idroidPlayingActive
         val expectedKeys = buildSet {
             addAll(knownIds)
             if (shouldHaveGlobal) add(GLOBAL_SESSION_ID)
         }
-        if (state.masterEnabled &&
-            lastAppliedYogaNonVolumeState == dspRelevantState &&
-            sessionEffectsMap.keys == expectedKeys
+        if (state.effectiveDspActive &&
+            lastAppliedDspState == dspRelevantState &&
+            sessionEffectsMap.keys == expectedKeys &&
+            sessionEffectsMap.values.none { it.warmingUp }
         ) {
             publishRuntimeStatus()
             return
         }
-        lastAppliedYogaNonVolumeState = if (state.masterEnabled) dspRelevantState else null
+        lastAppliedDspState = if (state.effectiveDspActive) dspRelevantState else null
 
-        if (!state.masterEnabled) {
-            val activeKnownIds = DolbyRepository.activeSessions.value.keys.filter { it > 0 }
-            val closedWhenOff = sessionEffectsMap.keys.filter { it != GLOBAL_SESSION_ID && it !in activeKnownIds }
+        if (!state.effectiveDspActive) {
+            val closedWhenOff = sessionEffectsMap.keys.filter { it != GLOBAL_SESSION_ID && it !in knownIds }
             for (sid in closedWhenOff) {
                 releaseSession(sid)
             }
@@ -356,18 +422,20 @@ class DolbyDspEngine(context: Context) {
             return
         }
 
-        // 1. Attach any active per-app media player sessions (sessionId > 0)
-        val knownAppSessionIds = DolbyRepository.activeSessions.value.keys.filter { it > 0 }
-        for (sid in knownAppSessionIds) {
-            ensureSessionAttached(sid)
+        // 1. Attach active per-app media player sessions (sessionId > 0) with -65dB Mute-First Anti-Blast Handshake
+        var newlyAttachedAppSession = false
+        for (sid in knownIds) {
+            if (ensureSessionAttached(sid)) {
+                newlyAttachedAppSession = true
+            }
         }
         // Remove closed app sessions
-        val staleIds = sessionEffectsMap.keys.filter { it != GLOBAL_SESSION_ID && it !in knownAppSessionIds }
+        val staleIds = sessionEffectsMap.keys.filter { it != GLOBAL_SESSION_ID && it !in knownIds }
         for (sid in staleIds) {
             releaseSession(sid)
         }
 
-        val activeAppDpCount = sessionEffectsMap.entries.count { it.key != GLOBAL_SESSION_ID && it.value.dp != null }
+        val activeAppDpCount = sessionEffectsMap.keys.count { it != GLOBAL_SESSION_ID }
 
         // 2. Prevent 2x double-processing & auto-bypass iDroid: only attach Global Mix (Session 0)
         //    when no per-app DP session is active AND iDroid is not actively playing.
@@ -380,14 +448,31 @@ class DolbyDspEngine(context: Context) {
         for (sid in sessionEffectsMap.keys) {
             applyStateToSession(sid, state)
         }
+
+        if (newlyAttachedAppSession) {
+            triggerAndroid17VolumeSyncHandshake()
+        }
+
         publishRuntimeStatus()
     }
 
     private fun refreshOutputDeviceAndReapply() {
         refreshOutputDeviceStateOnly()
-        // Publish hardware change first so DolbyRepository switches endpoint-specific XML profile defaults!
+        syncCurrentMediaVolume()
+        val hasAppSessions = sessionEffectsMap.keys.any { it != GLOBAL_SESSION_ID }
+        if (hasAppSessions) {
+            if (startedSessionIds.isEmpty()) {
+                pendingResyncOnNextStart = true
+            } else {
+                armWarmupOnActiveAppSessions()
+            }
+        }
         publishRuntimeStatus()
+        lastAppliedDspState = null
         applyState(DolbyRepository.state.value)
+        if (hasAppSessions && startedSessionIds.isNotEmpty()) {
+            triggerAndroid17VolumeSyncHandshake()
+        }
     }
 
     private fun refreshOutputDeviceStateOnly() {
@@ -420,7 +505,7 @@ class DolbyDspEngine(context: Context) {
                 AudioDeviceInfo.TYPE_USB_DEVICE -> "USB 数字耳机"
                 AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
                 AudioDeviceInfo.TYPE_BLE_HEADSET -> "蓝牙耳机"
-                else -> "外接音频设备"
+                else -> "外接耳机设备"
             }
             connectedDeviceName = if (prod.isNotEmpty() && !prod.equals("Android", ignoreCase = true)) {
                 "$typeLabel · $prod"
@@ -435,9 +520,9 @@ class DolbyDspEngine(context: Context) {
 
     private fun publishRuntimeStatus() {
         val dumpGranted = hasDumpPermission()
-        val globalAttached = sessionEffectsMap[GLOBAL_SESSION_ID]?.dp != null
+        val globalAttached = sessionEffectsMap.containsKey(GLOBAL_SESSION_ID)
         val activeMap = DolbyRepository.activeSessions.value
-        val attachedAppIds = sessionEffectsMap.keys.filter { it != GLOBAL_SESSION_ID && sessionEffectsMap[it]?.dp != null }
+        val attachedAppIds = sessionEffectsMap.keys.filter { it != GLOBAL_SESSION_ID }
         val activePlayingAttached = attachedAppIds.filter { it in startedSessionIds }
         val displayIds = if (activePlayingAttached.isNotEmpty()) activePlayingAttached else attachedAppIds
 
@@ -454,7 +539,7 @@ class DolbyDspEngine(context: Context) {
             }
             globalAttached -> "全局输出混音 (Session 0)"
             dumpGranted -> "增强捕获待命 (播放音乐即自动直通)"
-            else -> "未挂载 (请在播放器均衡器菜单开启)"
+            else -> "未挂载 (需一次性 ADB 增强授权)"
         }
 
         DolbyRepository.updateRuntimeHardwareStatus(
@@ -467,325 +552,237 @@ class DolbyDspEngine(context: Context) {
         )
     }
 
-    private fun ensureSessionAttached(sessionId: Int) {
-        if (sessionEffectsMap.containsKey(sessionId)) return
-
-        var dp: DynamicsProcessing? = null
-        var virt: Virtualizer? = null
+    /**
+     * Creates a single clean 20-band DynamicsProcessing instance (zero NXP Virtualizer!).
+     * For per-app sessions (`sessionId > 0`), starts muted at `-65 dB` (`warmingUp = true`) BEFORE enabling
+     * so Android 17's missing initial `EFFECT_CMD_SET_VOLUME` bug can NEVER blast 0 dBFS audio!
+     */
+    private fun ensureSessionAttached(sessionId: Int): Boolean {
+        if (sessionEffectsMap.containsKey(sessionId)) return false
 
         try {
-            // PostEQ disabled (false) because full 20-band EQ runs in PreEQ right before 20-band MBC/Regulator,
-            // matching Dolby DAX3's exact [EQ -> MBC -> 20-Band Regulator -> Output Limiter] topology.
             val config = DynamicsProcessing.Config.Builder(
                 DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
                 2,
                 true,
-                YogaDolbyTuningData.BAND_COUNT,
+                IosCoreAudioTuningData.BAND_COUNT,
                 true,
-                YogaDolbyTuningData.BAND_COUNT,
+                IosCoreAudioTuningData.BAND_COUNT,
                 false,
                 0,
                 true
             ).build()
 
-            dp = DynamicsProcessing(EFFECT_PRIORITY, sessionId, config)
+            val dp = DynamicsProcessing(EFFECT_PRIORITY, sessionId, config)
+            val needsAntiBlastHandshake = sessionId != GLOBAL_SESSION_ID
+            if (needsAntiBlastHandshake) {
+                dp.setInputGainAllChannelsTo(SAFE_MUTE_ATTACH_GAIN_DB)
+                dp.enabled = true
+            }
+            sessionEffectsMap[sessionId] = SessionEffects(
+                sessionId = sessionId,
+                dp = dp,
+                warmingUp = needsAntiBlastHandshake
+            )
+            return needsAntiBlastHandshake
         } catch (e: Throwable) {
             Log.w(TAG, "DynamicsProcessing attach skipped for session $sessionId: ${e.message}")
+            return false
         }
+    }
 
-        try {
-            virt = Virtualizer(EFFECT_PRIORITY, sessionId)
-        } catch (e: Throwable) {
-            Log.w(TAG, "Virtualizer attach skipped for session $sessionId: ${e.message}")
+    /**
+     * Android 17 (`CP2A.260605.016`) Anti-Blast Volume Handshake:
+     * Forces AudioFlinger's `EffectChain::setVolume_l` to push the exact hardware `PortVol` (e.g. `-48 dB`)
+     * into newly attached `DynamicsProcessing` across full `40ms` DEEP_BUFFER mixer cycles while `dp` is
+     * safely muted at `-65 dB`, then smoothly fades `inputGain` into `-9.5 dB` iOS headroom.
+     */
+    private fun triggerAndroid17VolumeSyncHandshake() {
+        mainHandler.post {
+            mainHandler.removeCallbacksAndMessages(HANDSHAKE_TOKEN)
+            suppressVolumeCallback = true
+
+            val curNow = try {
+                audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            } catch (_: Throwable) {
+                -1
+            }
+            if (curNow < 0) {
+                suppressVolumeCallback = false
+                finishWarmupAndApply()
+                return@post
+            }
+
+            if (handshakeRestoreVol < 0) {
+                handshakeRestoreVol = curNow
+            }
+            val targetVol = handshakeRestoreVol
+            val maxVol = try {
+                audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            } catch (_: Throwable) {
+                150
+            }
+            val nudgeVol = if (targetVol > 0) targetVol - 1 else (targetVol + 1).coerceAtMost(maxVol)
+
+            // Step 1 (+30ms): ensure AudioOut_15 mixer thread is awake with active track, then nudge 1/150 fine step
+            HandlerCompat.postDelayed(mainHandler, {
+                try {
+                    val liveNow = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                    if (liveNow == targetVol) {
+                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, nudgeVol, 0)
+                    }
+                } catch (_: Throwable) {
+                }
+            }, HANDSHAKE_TOKEN, 30L)
+
+            // Step 2 (+100ms, >1.5 DEEP_BUFFER 40ms cycles later): restore exact targetVol so EffectChain locks PortVol
+            HandlerCompat.postDelayed(mainHandler, {
+                try {
+                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
+                } catch (_: Throwable) {
+                }
+            }, HANDSHAKE_TOKEN, 100L)
+
+            // Step 3 (+155ms): soft intermediate fade-in (-22 dB) after PortVol is 100% latched in libdynproc
+            HandlerCompat.postDelayed(mainHandler, {
+                suppressVolumeCallback = false
+                for (holder in sessionEffectsMap.values) {
+                    if (holder.warmingUp) {
+                        try {
+                            holder.dp.setInputGainAllChannelsTo(-22.0f)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+            }, HANDSHAKE_TOKEN, 155L)
+
+            // Step 4 (+195ms): complete fade-in to -9.5 dB iOS lossless headroom
+            HandlerCompat.postDelayed(mainHandler, {
+                handshakeRestoreVol = -1
+                finishWarmupAndApply()
+            }, HANDSHAKE_TOKEN, 195L)
         }
+    }
 
-        if (dp != null || virt != null) {
-            sessionEffectsMap[sessionId] = SessionEffects(sessionId, dp, virt)
+    private fun finishWarmupAndApply() {
+        val latestState = DolbyRepository.state.value
+        synchronized(this@DolbyDspEngine) {
+            for (holder in sessionEffectsMap.values) {
+                if (holder.warmingUp) {
+                    holder.warmingUp = false
+                    applyStateToSession(holder.sessionId, latestState)
+                }
+            }
         }
     }
 
     private fun applyStateToSession(sessionId: Int, state: DolbyUiState) {
         val holder = sessionEffectsMap[sessionId] ?: return
-        val activeEndpoint = if (state.endpointOverride == EndpointOverride.AUTO) {
-            if (detectedHeadphone) ActiveEndpoint.HEADPHONE else ActiveEndpoint.SPEAKER
-        } else {
-            state.effectiveEndpoint
-        }
+        val dp = holder.dp
 
-        if (state.engineMode == SoundEngineMode.IOS_COREAUDIO) {
-            applyIosCoreAudioToSession(sessionId, holder, state, activeEndpoint)
-            return
-        }
+        try {
+            if (!state.effectiveDspActive) {
+                applyUnityBypassToDp(holder)
+                return
+            }
 
-        val spec = YogaDolbyTuningData.getFactorySpec(activeEndpoint, state.currentProfile)
-        val regHighDb = YogaDolbyTuningData.getRegulatorHighDb(activeEndpoint, state.currentProfile)
-        val regLowDb = YogaDolbyTuningData.getRegulatorLowDb(activeEndpoint, state.currentProfile)
+            val inputGainDb = if (holder.warmingUp) {
+                SAFE_MUTE_ATTACH_GAIN_DB
+            } else {
+                IosCoreAudioTuningData.IOS_PREGAIN_HEADROOM_DB
+            }
+            dp.setInputGainAllChannelsTo(inputGainDb)
 
-        // 1. 20-Band DynamicsProcessing (100% Verbatim PC XML Gain, EQ, MBC, and Regulator)
-        holder.dp?.let { dp ->
-            try {
-                if (!state.masterEnabled) {
-                    applyUnityBypassToDp(dp, sessionId)
-                } else {
-                    // Exact <pregain value="0"/> — ZERO artificial negative headroom attenuation!
-                    dp.setInputGainAllChannelsTo(0f)
+            // Stage A: 20-Band PreEQ (32-bit Float measured iOS 27.2.1 / iPhone 14 AID8008 transfer curve)
+            val iosPreEqDb = IosCoreAudioTuningData.computeIos20BandDb(state)
+            val preEq = DynamicsProcessing.Eq(true, true, IosCoreAudioTuningData.BAND_COUNT)
+            for (i in 0 until IosCoreAudioTuningData.BAND_COUNT) {
+                val cutoff = IosCoreAudioTuningData.BAND_CUTOFFS_HZ[i]
+                preEq.setBand(i, DynamicsProcessing.EqBand(true, cutoff, iosPreEqDb[i]))
+            }
+            dp.setPreEqAllChannelsTo(preEq)
 
-                    // Stage A: 20-Band PreEQ (exact VLLDP <audio-optimizer-bands> + CP IEQ/GEQ/Dialog/Bass/SlidingBass)
-                    val composite20Db = YogaDolbyTuningData.computeComposite20BandDb(state, activeEndpoint)
-                    val preEq = DynamicsProcessing.Eq(true, true, YogaDolbyTuningData.BAND_COUNT)
-                    for (i in 0 until YogaDolbyTuningData.BAND_COUNT) {
-                        val cutoff = YogaDolbyTuningData.BAND_CUTOFFS_HZ[i]
-                        preEq.setBand(i, DynamicsProcessing.EqBand(true, cutoff, composite20Db[i]))
-                    }
-                    dp.setPreEqAllChannelsTo(preEq)
-
-                    // Stage B: 20-Band MBC + DAX3 Regulator + <volmax-boost> + <mb-compressor-tuning>
-                    val mbc = DynamicsProcessing.Mbc(true, true, YogaDolbyTuningData.BAND_COUNT)
-                    val vlNorm = if (state.volumeLevelerEnabled) {
-                        (state.volumeLevelerAmount / 10f).coerceIn(0f, 1f)
-                    } else {
-                        0f
-                    }
-
-                    val attackMs = when {
-                        spec.vlldpMbcEnabled -> spec.vlldpMbcAttackMs // Exact 25ms from Speaker XML
-                        state.volumeLevelerEnabled -> 15f
-                        else -> spec.vlldpMbcAttackMs                 // Exact 10ms from XML
-                    }
-                    val releaseMs = when {
-                        spec.vlldpMbcEnabled -> spec.vlldpMbcReleaseMs // Exact 200ms from Speaker XML
-                        state.volumeLevelerEnabled -> 140f
-                        else -> 80f
-                    }
-
-                    for (i in 0 until YogaDolbyTuningData.BAND_COUNT) {
-                        val cutoff = YogaDolbyTuningData.BAND_CUTOFFS_HZ[i]
-
-                        // Exact XML makeup gain: <volmax-boost> (+4dB or +6dB) + <mb-compressor-tuning> (+1.3125dB or +3dB)
-                        val mbcGroupMakeupDb = if (spec.vlldpMbcEnabled) {
-                            if (i < 3) spec.vlldpMbcLowGroupMakeupDb else spec.vlldpMbcHighGroupMakeupDb
-                        } else {
-                            0f
-                        }
-                        val vlUpwardDb = if (state.volumeLevelerEnabled) vlNorm * 1.5f else 0f
-                        val totalMakeupDb = (spec.volmaxBoostDb + mbcGroupMakeupDb + vlUpwardDb).coerceIn(0f, 9.5f)
-
-                        // Exact XML Regulator <threshold_low> (-12 dBFS on HP, -19.25..-22.75 dBFS on Speaker bass)
-                        // lowered toward <volume-leveler-in-target value="-320"/> (-20 dBFS) when Volume Leveler is active
-                        val baseLowThresh = if (totalMakeupDb >= 7.0f && regLowDb[i] > -14f) {
-                            -14.0f
-                        } else {
-                            regLowDb[i]
-                        }
-                        val thresholdDb = if (state.volumeLevelerEnabled) {
-                            minOf(baseLowThresh, -12.0f - vlNorm * 8.0f)
-                        } else {
-                            baseLowThresh
-                        }.coerceIn(-36f, -4f)
-
-                        // Closed-form DAX3 Regulator ratio so quiet/mid audio gets 100% of totalMakeupDb (+4 to +9 dB),
-                        // while 0 dBFS peaks regulate cleanly to regHighDb[i] (0 dBFS on HP, -7.25..-10.75 dBFS on SPK bass)
-                        val allowedSwingAboveThresh = (regHighDb[i] - thresholdDb - totalMakeupDb).coerceAtLeast(2.2f)
-                        val regulatorRatio = (-thresholdDb) / allowedSwingAboveThresh
-                        val minVlRatio = if (state.volumeLevelerEnabled) (1.5f + vlNorm * 1.3f) else 1.4f
-                        val ratio = max(regulatorRatio, minVlRatio).coerceIn(1.35f, 8.0f)
-
-                        mbc.setBand(
-                            i,
-                            DynamicsProcessing.MbcBand(
-                                true,
-                                cutoff,
-                                attackMs,
-                                releaseMs,
-                                ratio,
-                                thresholdDb,
-                                6.0f,  // Smooth 6dB soft knee matching regulator-timbre-preservation=12
-                                -90f,  // Exact <noise-gate-threshold value="-1440"/> (-1440 / 16 = -90.0 dBFS!)
-                                1.0f,
-                                0f,
-                                totalMakeupDb
-                            )
-                        )
-                    }
-                    dp.setMbcAllChannelsTo(mbc)
-
-                    // Stage C: Final transparent peak ceiling (-0.2 dBFS) + exact post-processing level matching
-                    // Cancels Dolby's +4dB/+6dB volmax loudness jump strictly AFTER all 20-band EQ/MBC/Regulator
-                    // processing finishes, preserving 100% of v1.1.0 tone & resonance at stock phone volume steps.
-                    val postLevelMatchDb = -spec.volmaxBoostDb
-                    val limiter = DynamicsProcessing.Limiter(
+            // Stage B: 20-Band MBC (Headroom- & PreEQ-compensated AUMeisterStueck 5ms/55ms dynamic compressor)
+            val effectiveVol = if (state.detectedHeadphone) {
+                state.mediaVolumeRatio.coerceAtMost(0.46f)
+            } else {
+                state.mediaVolumeRatio
+            }
+            val mbc = DynamicsProcessing.Mbc(true, true, IosCoreAudioTuningData.BAND_COUNT)
+            for (i in 0 until IosCoreAudioTuningData.BAND_COUNT) {
+                val cutoff = IosCoreAudioTuningData.BAND_CUTOFFS_HZ[i]
+                val z = IosCoreAudioTuningData.getMbcBandSpec(
+                    bandIndex = i,
+                    preEqGainDb = iosPreEqDb[i],
+                    volumeRatio = effectiveVol
+                )
+                mbc.setBand(
+                    i,
+                    DynamicsProcessing.MbcBand(
                         true,
-                        true,
-                        0,
+                        cutoff,
+                        z.attackMs,
+                        z.releaseMs,
+                        z.ratio,
+                        z.thresholdDb,
+                        6.0f,
+                        -90f,
                         1.0f,
-                        45.0f,
-                        20.0f,
-                        -0.2f,
-                        postLevelMatchDb
+                        0f,
+                        z.makeupDb
                     )
-                    dp.setLimiterAllChannelsTo(limiter)
-
-                    if (!dp.enabled) {
-                        dp.enabled = true
-                    }
-                }
-            } catch (e: Throwable) {
-                Log.w(TAG, "Failed updating DynamicsProcessing on session $sessionId: ${e.message}")
+                )
             }
-        }
+            dp.setMbcAllChannelsTo(mbc)
 
-        // 2. Hardware Surround Virtualizer (<surround-decoder-enable> + <surround-boost>)
-        //    NO 0.65f speaker reduction — 100% full strength on both Headphone and Speaker per XML!
-        holder.virtualizer?.let { virt ->
-            try {
-                val shouldEnable = state.masterEnabled && state.surroundEnabled
-                if (!shouldEnable) {
-                    virt.enabled = false
-                } else {
-                    if (virt.strengthSupported) {
-                        // In PC XML: surroundAmount=0 (Game) means decoder ON with 0 extra boost (550/1000 base width);
-                        // surroundAmount=3 (Custom, +3dB) -> 730/1000; surroundAmount=6 (Dynamic/Movie, +6dB) -> 910/1000;
-                        // surroundAmount=10 -> 1000/1000.
-                        val strength = (550f + (state.surroundAmount.coerceIn(0f, 10f) / 10f) * 450f)
-                            .toInt()
-                            .coerceIn(0, 1000)
-                            .toShort()
-                        virt.setStrength(strength)
-                    }
-                    if (!virt.enabled) {
-                        virt.enabled = true
-                    }
-                }
-            } catch (e: Throwable) {
-                Log.w(TAG, "Failed updating Virtualizer on session $sessionId: ${e.message}")
+            // Stage C: AUControlFreak final safety ceiling (-0.2 dBFS, 0.0 dB postGain)
+            val limiter = DynamicsProcessing.Limiter(
+                true,
+                true,
+                0,
+                1.0f,
+                50.0f,
+                20.0f,
+                -0.2f,
+                0.0f
+            )
+            dp.setLimiterAllChannelsTo(limiter)
+
+            if (!dp.enabled) {
+                dp.enabled = true
             }
-        }
-    }
-
-    private fun applyIosCoreAudioToSession(
-        sessionId: Int,
-        holder: SessionEffects,
-        state: DolbyUiState,
-        activeEndpoint: ActiveEndpoint
-    ) {
-        holder.dp?.let { dp ->
-            try {
-                if (!state.masterEnabled) {
-                    applyUnityBypassToDp(dp, sessionId)
-                } else {
-                    dp.setInputGainAllChannelsTo(0f)
-
-                    // Stage A: 20-Band PreEQ (32-bit Float measured iOS 27.2.1 / iPhone 14 AID8008 transfer curve)
-                    val iosPreEqDb = IosCoreAudioTuningData.computeIos20BandDb(state, activeEndpoint)
-                    val preEq = DynamicsProcessing.Eq(true, true, YogaDolbyTuningData.BAND_COUNT)
-                    for (i in 0 until YogaDolbyTuningData.BAND_COUNT) {
-                        val cutoff = YogaDolbyTuningData.BAND_CUTOFFS_HZ[i]
-                        preEq.setBand(i, DynamicsProcessing.EqBand(true, cutoff, iosPreEqDb[i]))
-                    }
-                    dp.setPreEqAllChannelsTo(preEq)
-
-                    // Stage B: 20-Band MBC (PreEQ-threshold-compensated AUMeisterStueck 5ms/55ms dynamic compressor)
-                    val mbc = DynamicsProcessing.Mbc(true, true, YogaDolbyTuningData.BAND_COUNT)
-                    for (i in 0 until YogaDolbyTuningData.BAND_COUNT) {
-                        val cutoff = YogaDolbyTuningData.BAND_CUTOFFS_HZ[i]
-                        val z = IosCoreAudioTuningData.getMbcBandSpec(
-                            bandIndex = i,
-                            preEqGainDb = iosPreEqDb[i],
-                            activeEndpoint = activeEndpoint,
-                            hpStyle = state.iosHeadphoneStyle,
-                            volumeRatio = state.mediaVolumeRatio
-                        )
-                        mbc.setBand(
-                            i,
-                            DynamicsProcessing.MbcBand(
-                                true,
-                                cutoff,
-                                z.attackMs,
-                                z.releaseMs,
-                                z.ratio,
-                                z.thresholdDb,
-                                6.0f,
-                                -90f,
-                                1.0f,
-                                0f,
-                                z.makeupDb
-                            )
-                        )
-                    }
-                    dp.setMbcAllChannelsTo(mbc)
-
-                    // Stage C: AUControlFreak true-peak limiter (-0.2 dBFS) + K-weighted post-limiter level match
-                    val postMatchDb = IosCoreAudioTuningData.getPostLevelMatchDb(
-                        activeEndpoint = activeEndpoint,
-                        hpStyle = state.iosHeadphoneStyle,
-                        volumeRatio = state.mediaVolumeRatio
-                    )
-                    val limiter = DynamicsProcessing.Limiter(
-                        true,
-                        true,
-                        0,
-                        1.0f,
-                        50.0f,
-                        20.0f,
-                        -0.2f,
-                        postMatchDb
-                    )
-                    dp.setLimiterAllChannelsTo(limiter)
-
-                    if (!dp.enabled) {
-                        dp.enabled = true
-                    }
-                }
-            } catch (e: Throwable) {
-                Log.w(TAG, "Failed updating iOS CoreAudio DP on session $sessionId: ${e.message}")
-            }
-        }
-
-        holder.virtualizer?.let { virt ->
-            try {
-                val strength = IosCoreAudioTuningData.getVirtualizerStrength(activeEndpoint, state.iosHeadphoneStyle)
-                val shouldEnable = state.masterEnabled && strength > 0
-                if (!shouldEnable) {
-                    virt.enabled = false
-                } else {
-                    if (virt.strengthSupported) {
-                        virt.setStrength(strength)
-                    }
-                    if (!virt.enabled) {
-                        virt.enabled = true
-                    }
-                }
-            } catch (e: Throwable) {
-                Log.w(TAG, "Failed updating iOS AUXTC Virtualizer on session $sessionId: ${e.message}")
-            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "Failed updating iOS CoreAudio DP on session $sessionId: ${e.message}")
         }
     }
 
     /**
      * Android 17 EffectChain `EFFECT_FLAG_VOLUME_CTRL` Glitch-Free Bypass:
-     * On per-app DEEP_BUFFER sessions (sessionId > 0), calling `dp.enabled = false` forces AudioFlinger
-     * to hand off `-35 dB` track volume control back to AudioMixer, causing a 1-buffer (40ms) 0 dBFS full-volume blast!
-     * Keeping `dp.enabled = true` with 0.0 dB unity passthrough stages holds volume control seamlessly with zero spike.
+     * Keeps `dp.enabled = true` on `sessionId > 0` with 0.0 dB unity passthrough stages so AudioFlinger
+     * never hands off volume control back to AudioMixer (preventing 40ms 0 dBFS ramp blasts).
      */
-    private fun applyUnityBypassToDp(dp: DynamicsProcessing, sessionId: Int) {
-        if (sessionId == GLOBAL_SESSION_ID) {
+    private fun applyUnityBypassToDp(holder: SessionEffects) {
+        val dp = holder.dp
+        if (holder.sessionId == GLOBAL_SESSION_ID) {
             dp.enabled = false
             return
         }
-        dp.setInputGainAllChannelsTo(0f)
-        val flatEq = DynamicsProcessing.Eq(true, false, YogaDolbyTuningData.BAND_COUNT)
-        for (i in 0 until YogaDolbyTuningData.BAND_COUNT) {
-            flatEq.setBand(i, DynamicsProcessing.EqBand(false, YogaDolbyTuningData.BAND_CUTOFFS_HZ[i], 0f))
+
+        dp.setInputGainAllChannelsTo(if (holder.warmingUp) SAFE_MUTE_ATTACH_GAIN_DB else 0.0f)
+
+        val flatEq = DynamicsProcessing.Eq(true, false, IosCoreAudioTuningData.BAND_COUNT)
+        for (i in 0 until IosCoreAudioTuningData.BAND_COUNT) {
+            flatEq.setBand(i, DynamicsProcessing.EqBand(false, IosCoreAudioTuningData.BAND_CUTOFFS_HZ[i], 0f))
         }
         dp.setPreEqAllChannelsTo(flatEq)
 
-        val flatMbc = DynamicsProcessing.Mbc(true, false, YogaDolbyTuningData.BAND_COUNT)
-        for (i in 0 until YogaDolbyTuningData.BAND_COUNT) {
+        val flatMbc = DynamicsProcessing.Mbc(true, false, IosCoreAudioTuningData.BAND_COUNT)
+        for (i in 0 until IosCoreAudioTuningData.BAND_COUNT) {
             flatMbc.setBand(
                 i,
                 DynamicsProcessing.MbcBand(
                     false,
-                    YogaDolbyTuningData.BAND_CUTOFFS_HZ[i],
+                    IosCoreAudioTuningData.BAND_CUTOFFS_HZ[i],
                     10f,
                     80f,
                     1.0f,
@@ -811,18 +808,16 @@ class DolbyDspEngine(context: Context) {
     private fun releaseSession(sessionId: Int) {
         val removed = sessionEffectsMap.remove(sessionId) ?: return
         try {
-            removed.dp?.enabled = false
-            removed.dp?.release()
-        } catch (_: Throwable) {
-        }
-        try {
-            removed.virtualizer?.enabled = false
-            removed.virtualizer?.release()
+            if (sessionId == GLOBAL_SESSION_ID) {
+                removed.dp.enabled = false
+            }
+            removed.dp.release()
         } catch (_: Throwable) {
         }
     }
 
     private fun releaseAllSessions() {
+        syncedActiveSessions.clear()
         val keys = sessionEffectsMap.keys.toList()
         for (sid in keys) {
             releaseSession(sid)

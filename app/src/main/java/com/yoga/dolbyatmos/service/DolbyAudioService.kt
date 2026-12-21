@@ -20,7 +20,6 @@ import com.yoga.dolbyatmos.R
 import com.yoga.dolbyatmos.audio.DolbyDspEngine
 import com.yoga.dolbyatmos.data.DolbyRepository
 import com.yoga.dolbyatmos.model.DolbyUiState
-import com.yoga.dolbyatmos.model.SoundEngineMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -119,7 +118,7 @@ class DolbyAudioService : Service() {
             var lastNotifKey = ""
             DolbyRepository.state.collectLatest { uiState ->
                 dspEngine.applyState(uiState)
-                val notifKey = "${uiState.masterEnabled}|${uiState.engineMode}|${uiState.currentProfile}|${uiState.effectiveEndpoint}|${uiState.iosHeadphoneStyle}|${uiState.connectedDeviceName}"
+                val notifKey = "${uiState.masterEnabled}|${uiState.bypassOnHeadphone}|${uiState.effectiveEndpoint}|${uiState.connectedDeviceName}"
                 if (notifKey != lastNotifKey) {
                     lastNotifKey = notifKey
                     updateNotification(uiState)
@@ -171,10 +170,10 @@ class DolbyAudioService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "杜比音效实时引擎",
+            "iOS 原厂音效实时引擎",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "保持 20 段零延迟动态音频引擎在后台生效"
+            description = "保持 20 段零延迟 iOS 27 原厂动态音频引擎在后台生效"
             setShowBadge(false)
         }
         nm.createNotificationChannel(channel)
@@ -200,20 +199,13 @@ class DolbyAudioService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val isIos = state.engineMode == SoundEngineMode.IOS_COREAUDIO
         val title = when {
-            !state.masterEnabled -> "音效引擎已暂停（直通原声）"
-            isIos -> "iOS 原厂音效已开启 · iPhone 14 (AID8008)"
-            else -> "杜比音效已开启 · ${state.currentProfile.titleCn}模式"
+            !state.masterEnabled -> "音效引擎已暂停（原生直通）"
+            !state.effectiveDspActive -> "耳机已自动直通原声"
+            else -> "iOS 27 原厂音效已开启 · iPhone 14"
         }
 
-        val subtitle = buildString {
-            append(state.effectiveEndpoint.labelForEngine(state.engineMode, state.iosHeadphoneStyle))
-            append("（")
-            append(state.connectedDeviceName)
-            append("）")
-        }
-
+        val subtitle = "${state.effectiveEndpoint.labelCn}（${state.connectedDeviceName}）"
         val toggleLabel = if (state.masterEnabled) "暂停音效" else "开启音效"
 
         return NotificationCompat.Builder(this, CHANNEL_ID)

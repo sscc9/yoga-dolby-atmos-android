@@ -46,21 +46,21 @@ jobs:
       - name: Prepare Dist Artifacts
         run: |
           mkdir -p output-apk
-          cp app/build/outputs/apk/release/app-release.apk output-apk/YogaDolbyAtmos-v1.2.2-Android17Fix-Release-Signed.apk
-          cp app/build/outputs/apk/debug/app-debug.apk output-apk/YogaDolbyAtmos-v1.2.2-Android17Fix-Debug.apk
+          cp app/build/outputs/apk/release/app-release.apk output-apk/IOSCoreAudio-v1.3.0-PureIOS27-Release-Signed.apk
+          cp app/build/outputs/apk/debug/app-debug.apk output-apk/IOSCoreAudio-v1.3.0-PureIOS27-Debug.apk
           ls -lh output-apk/
 
       - name: Upload Signed APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: YogaDolbyAtmos-APK-v1.2.2
+          name: IOSCoreAudio-APK-v1.3.0
           path: output-apk/*.apk
 
       - name: Create or Update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create v1.2.2 output-apk/*.apk \
-            --title "YOGA 83BU 杜比 + 一键 iOS 原厂双引擎 · 安卓 17 深度适配版 v1.2.2" \
-            --notes "1. 修复安卓 17 独立会话 (AudioOut_15) 关闭开关时 EffectChain 移交音量控制权导致的 40ms 音量闪爆问题； 2. 移除 NXP 软件 Virtualizer 在独立会话下造成的 -4dB 预衰减与单声道中置低音抵消，并以人声频段 (0dB) 对齐后级增益，完整释放 iOS 实测 141Hz +12.8dB 原生低音功率。" \
-            || gh release upload v1.2.2 output-apk/*.apk --clobber
+          gh release create v1.3.0 output-apk/*.apk \
+            --title "iOS 27 原厂音效纯粹版 (32-bit无损测绘 · -9.5dB动态余量 · 安卓17零爆音) v1.3.0" \
+            --notes "1. 移除 YOGA 杜比与冗余耳机子模式，精简为纯粹 iOS 27 (iPhone 14 AID8008) 原厂声学引擎，外放与耳机同步生效； 2. 新增苹果原厂 -9.5 dB 前置无损数字动态余量，彻底消除 0 dBFS 限幅器削顶压制，完整释放耳机与外放 141Hz +12.8dB 澎湃低音与人声纯净度； 3. 新增安卓 17 独立会话仅播放态挂载 + -65dB 静音音量同步握手 + 默认隐藏最近任务防误杀，根除中途重连或唤醒爆音。" \
+            || gh release upload v1.3.0 output-apk/*.apk --clobber
