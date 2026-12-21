@@ -20,6 +20,7 @@ import com.yoga.dolbyatmos.R
 import com.yoga.dolbyatmos.audio.DolbyDspEngine
 import com.yoga.dolbyatmos.data.DolbyRepository
 import com.yoga.dolbyatmos.model.DolbyUiState
+import com.yoga.dolbyatmos.model.SoundEngineMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -115,9 +116,14 @@ class DolbyAudioService : Service() {
         )
 
         serviceScope.launch {
+            var lastNotifKey = ""
             DolbyRepository.state.collectLatest { uiState ->
                 dspEngine.applyState(uiState)
-                updateNotification(uiState)
+                val notifKey = "${uiState.masterEnabled}|${uiState.engineMode}|${uiState.currentProfile}|${uiState.effectiveEndpoint}|${uiState.iosHeadphoneStyle}|${uiState.connectedDeviceName}"
+                if (notifKey != lastNotifKey) {
+                    lastNotifKey = notifKey
+                    updateNotification(uiState)
+                }
             }
         }
     }
@@ -194,14 +200,15 @@ class DolbyAudioService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val title = if (state.masterEnabled) {
-            "杜比音效已开启 · ${state.currentProfile.titleCn}模式"
-        } else {
-            "杜比音效已暂停（直通原声）"
+        val isIos = state.engineMode == SoundEngineMode.IOS_COREAUDIO
+        val title = when {
+            !state.masterEnabled -> "音效引擎已暂停（直通原声）"
+            isIos -> "iOS 原厂音效已开启 · iPhone 14 (AID8008)"
+            else -> "杜比音效已开启 · ${state.currentProfile.titleCn}模式"
         }
 
         val subtitle = buildString {
-            append(state.effectiveEndpoint.labelCn)
+            append(state.effectiveEndpoint.labelForEngine(state.engineMode, state.iosHeadphoneStyle))
             append("（")
             append(state.connectedDeviceName)
             append("）")

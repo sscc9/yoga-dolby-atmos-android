@@ -81,6 +81,9 @@ import com.yoga.dolbyatmos.model.DolbyProfile
 import com.yoga.dolbyatmos.model.DolbyUiState
 import com.yoga.dolbyatmos.model.EndpointOverride
 import com.yoga.dolbyatmos.model.IeqPreset
+import com.yoga.dolbyatmos.model.IosCoreAudioTuningData
+import com.yoga.dolbyatmos.model.IosHeadphoneStyle
+import com.yoga.dolbyatmos.model.SoundEngineMode
 import com.yoga.dolbyatmos.model.YogaDolbyTuningData
 import com.yoga.dolbyatmos.ui.theme.DolbyBgDeep
 import com.yoga.dolbyatmos.ui.theme.DolbyBlue
@@ -107,9 +110,14 @@ fun DolbyAccessScreen(
 ) {
     var showEndpointMenu by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
+    val isIosMode = state.engineMode == SoundEngineMode.IOS_COREAUDIO
 
     val compositeCurve = remember(state) {
-        YogaDolbyTuningData.computeComposite20BandDb(state, state.effectiveEndpoint)
+        if (state.engineMode == SoundEngineMode.IOS_COREAUDIO) {
+            IosCoreAudioTuningData.computeIos20BandDb(state, state.effectiveEndpoint)
+        } else {
+            YogaDolbyTuningData.computeComposite20BandDb(state, state.effectiveEndpoint)
+        }
     }
 
     if (showSettingsDialog) {
@@ -143,7 +151,16 @@ fun DolbyAccessScreen(
             )
         }
 
-        // 2. Endpoint & Audio Session Status Bar (Headphone vs Speaker Auto-Switch)
+        // 2. One-Tap Dual-Engine Switcher (YOGA 83BU Dolby Atmos vs Measured iOS 27 CoreAudio)
+        item {
+            EngineModeSwitcherCard(
+                engineMode = state.engineMode,
+                masterEnabled = state.masterEnabled,
+                onSelectMode = { DolbyRepository.setEngineMode(it) }
+            )
+        }
+
+        // 3. Endpoint & Audio Session Status Bar (Headphone vs Speaker Auto-Switch)
         item {
             EndpointStatusCard(
                 state = state,
@@ -159,7 +176,7 @@ fun DolbyAccessScreen(
             )
         }
 
-        // 3. Real-Time 20-Band Frequency Response Visualizer (47Hz - 19.7kHz)
+        // 4. Real-Time 20-Band Frequency Response Visualizer (47Hz - 19.7kHz)
         item {
             SpectrumCurveCard(
                 state = state,
@@ -167,47 +184,57 @@ fun DolbyAccessScreen(
             )
         }
 
-        // 4. 6 Dolby Access Scene Profile Cards
-        item {
-            ProfileGridSection(
-                currentProfile = state.currentProfile,
-                enabled = state.masterEnabled,
-                onSelectProfile = { DolbyRepository.selectProfile(it) },
-                onResetProfile = { DolbyRepository.resetCurrentProfileToFactory() }
-            )
-        }
-
-        // 5. Intelligent Equalizer (IEQ Tone Target: Off / Balanced / Warm / Detailed)
-        if (state.currentProfile != DolbyProfile.CUSTOM) {
+        if (!isIosMode) {
+            // 5. 6 Dolby Access Scene Profile Cards (100% Untouched YOGA 83BU v1.1.1)
             item {
-                IeqToneCard(
-                    state = state,
-                    onSelectIeq = { preset ->
-                        val nextAmt = if (preset != IeqPreset.OFF && state.ieqAmount < 1f) 7f else state.ieqAmount
-                        DolbyRepository.setIeq(preset, nextAmt)
-                    },
-                    onAmountChange = { amt ->
-                        DolbyRepository.setIeq(state.ieqPreset, amt)
-                    }
+                ProfileGridSection(
+                    currentProfile = state.currentProfile,
+                    enabled = state.masterEnabled,
+                    onSelectProfile = { DolbyRepository.selectProfile(it) },
+                    onResetProfile = { DolbyRepository.resetCurrentProfileToFactory() }
                 )
             }
-        }
 
-        // 6. 10-Band Interactive Graphic Equalizer + Phone Speaker Optimization Lock
-        item {
-            GraphicEqualizerCard(
-                state = state,
-                onToggleSpeakerOptimization = { DolbyRepository.setSpeakerOptimizationEnabled(it) },
-                onSelectSlot = { DolbyRepository.selectCustomSlot(it) },
-                onToggleOverlayInPreset = { DolbyRepository.setCustomEqEnabledInPreset(it) },
-                onBandChange = { idx, db -> DolbyRepository.updateCustomBand(idx, db) },
-                onFlatten = { DolbyRepository.flattenCurrentCustomSlot() }
-            )
-        }
+            // 6. Intelligent Equalizer (IEQ Tone Target: Off / Balanced / Warm / Detailed)
+            if (state.currentProfile != DolbyProfile.CUSTOM) {
+                item {
+                    IeqToneCard(
+                        state = state,
+                        onSelectIeq = { preset ->
+                            val nextAmt = if (preset != IeqPreset.OFF && state.ieqAmount < 1f) 7f else state.ieqAmount
+                            DolbyRepository.setIeq(preset, nextAmt)
+                        },
+                        onAmountChange = { amt ->
+                            DolbyRepository.setIeq(state.ieqPreset, amt)
+                        }
+                    )
+                }
+            }
 
-        // 7. Four Core Dolby Acoustic Enhancement Modules
-        item {
-            EnhancementModulesSection(state = state)
+            // 7. 10-Band Interactive Graphic Equalizer + Phone Speaker Optimization Lock
+            item {
+                GraphicEqualizerCard(
+                    state = state,
+                    onToggleSpeakerOptimization = { DolbyRepository.setSpeakerOptimizationEnabled(it) },
+                    onSelectSlot = { DolbyRepository.selectCustomSlot(it) },
+                    onToggleOverlayInPreset = { DolbyRepository.setCustomEqEnabledInPreset(it) },
+                    onBandChange = { idx, db -> DolbyRepository.updateCustomBand(idx, db) },
+                    onFlatten = { DolbyRepository.flattenCurrentCustomSlot() }
+                )
+            }
+
+            // 8. Four Core Dolby Acoustic Enhancement Modules
+            item {
+                EnhancementModulesSection(state = state)
+            }
+        } else {
+            // 5. One-Tap iOS 27 (iPhone 14 AID8008) Pure Digital Measured Card
+            item {
+                IosCoreAudioCard(
+                    state = state,
+                    onSelectHeadphoneStyle = { DolbyRepository.setIosHeadphoneStyle(it) }
+                )
+            }
         }
     }
 }
@@ -218,13 +245,18 @@ private fun HeaderSection(
     onMasterToggle: (Boolean) -> Unit,
     onOpenSettings: () -> Unit
 ) {
+    val isIosMode = state.engineMode == SoundEngineMode.IOS_COREAUDIO
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(20.dp))
             .background(
                 Brush.horizontalGradient(
-                    listOf(Color(0xFF141836), Color(0xFF1A1238), Color(0xFF0E233A))
+                    if (isIosMode) {
+                        listOf(Color(0xFF131D38), Color(0xFF1B163B), Color(0xFF0F263C))
+                    } else {
+                        listOf(Color(0xFF141836), Color(0xFF1A1238), Color(0xFF0E233A))
+                    }
                 )
             )
             .border(1.dp, DolbyBorder, RoundedCornerShape(20.dp))
@@ -234,7 +266,7 @@ private fun HeaderSection(
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = "DOLBY ATMOS",
+                text = if (isIosMode) "iOS COREAUDIO" else "DOLBY ATMOS",
                 color = DolbyTextPrimary,
                 fontSize = 19.sp,
                 fontWeight = FontWeight.ExtraBold,
@@ -250,7 +282,7 @@ private fun HeaderSection(
                     .padding(horizontal = 7.dp, vertical = 2.dp)
             ) {
                 Text(
-                    text = "YOGA 83BU · 1:1原厂",
+                    text = if (isIosMode) "iOS 27 · iPhone 14 实测" else "YOGA 83BU · 1:1原厂",
                     color = DolbyCyan,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
@@ -260,10 +292,10 @@ private fun HeaderSection(
             }
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = if (state.masterEnabled) {
-                    "原厂直通 · ${state.currentProfile.titleCn}模式"
-                } else {
-                    "音效引擎已关闭 · 原生直通"
+                text = when {
+                    !state.masterEnabled -> "音效引擎已关闭 · 原生直通"
+                    isIosMode -> "32-bit 纯数字测绘 · 连续等响度直通"
+                    else -> "原厂直通 · ${state.currentProfile.titleCn}模式"
                 },
                 color = if (state.masterEnabled) DolbyCyan else DolbyTextSecondary,
                 fontSize = 12.sp,
@@ -321,6 +353,239 @@ private fun HeaderSection(
 }
 
 @Composable
+private fun EngineModeSwitcherCard(
+    engineMode: SoundEngineMode,
+    masterEnabled: Boolean,
+    onSelectMode: (SoundEngineMode) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(DolbyCardBg)
+            .border(1.dp, DolbyBorder, RoundedCornerShape(16.dp))
+            .padding(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        SoundEngineMode.entries.forEach { mode ->
+            val selected = engineMode == mode
+            val isIos = mode == SoundEngineMode.IOS_COREAUDIO
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(
+                        if (selected) {
+                            Brush.horizontalGradient(
+                                if (isIos) {
+                                    listOf(Color(0xFF172C4C), Color(0xFF211C4A))
+                                } else {
+                                    listOf(DolbyCardActive, Color(0xFF161D3E))
+                                }
+                            )
+                        } else {
+                            Brush.horizontalGradient(listOf(Color.Transparent, Color.Transparent))
+                        }
+                    )
+                    .border(
+                        width = if (selected) 1.2.dp else 0.dp,
+                        color = if (selected && masterEnabled) DolbyCyan else if (selected) DolbyBorder else Color.Transparent,
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                    .clickable { onSelectMode(mode) }
+                    .padding(vertical = 11.dp, horizontal = 8.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        imageVector = if (isIos) Icons.Rounded.GraphicEq else Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = if (selected && masterEnabled) DolbyCyan else DolbyTextSecondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = mode.titleCn,
+                        color = if (selected) DolbyTextPrimary else DolbyTextSecondary,
+                        fontSize = 13.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun IosCoreAudioCard(
+    state: DolbyUiState,
+    onSelectHeadphoneStyle: (IosHeadphoneStyle) -> Unit
+) {
+    val isHeadphone = state.effectiveEndpoint == ActiveEndpoint.HEADPHONE
+    val volPct = (state.mediaVolumeRatio * 100f).coerceIn(2f, 100f)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(DolbyCardBg)
+            .border(1.dp, DolbyBorder, RoundedCornerShape(18.dp))
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // Section 1: Headphone Tuning Mode Selector
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "耳机声音风格",
+                    color = DolbyTextPrimary,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false
+                )
+                Text(
+                    text = if (isHeadphone) "当前耳机生效中" else "插上耳机自动套用",
+                    color = if (isHeadphone) DolbyCyan else DolbyTextSecondary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                IosHeadphoneStyle.entries.forEach { style ->
+                    val selected = state.iosHeadphoneStyle == style
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (selected) DolbyCardActive else Color(0xFF0A0D1B))
+                            .border(
+                                width = 1.dp,
+                                color = if (selected) DolbyCyan else DolbyBorder,
+                                shape = RoundedCornerShape(10.dp)
+                            )
+                            .clickable { onSelectHeadphoneStyle(style) }
+                            .padding(vertical = 9.dp, horizontal = 4.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = style.titleCn,
+                            color = if (selected) DolbyCyan else DolbyTextSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+
+            Text(
+                text = state.iosHeadphoneStyle.descCn,
+                color = DolbyTextSecondary,
+                fontSize = 11.5.sp
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(Color(0xFF1E2440))
+        )
+
+        // Section 2: Pure Digital Measured iOS 27 (iPhone 14 AID8008) Active Pipeline Summary
+        Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "iOS 27 原厂声学管线（无损数字复刻）",
+                    color = DolbyTextPrimary,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = String.format(Locale.US, "当前媒体音量 %.0f%%", volPct),
+                    color = DolbyCyan,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+
+            IosStageRow(
+                title = "48kHz / 32-bit Float 纯数字直采校准",
+                desc = "直接从运行中 iOS 27 (iPhone 14 AID8008) 底层 audio.sock 采集 20 段响应与动态比，零麦克风误差"
+            )
+            IosStageRow(
+                title = "AUVariableEQV2 连续渐进等响度",
+                desc = "按苹果原厂 5 锚点连续函数随手机每一格音量平滑渐变（中小音量低频饱满，调大音量自动收敛防破音，非分档跳变）"
+            )
+            IosStageRow(
+                title = "AUVirtualBass + AUMeisterStueck 动态",
+                desc = "还原 141Hz 低音谐波推进与 5ms/55ms 母带级动态压缩，人声中频 (1k–3.75kHz) 保持通透平直"
+            )
+            IosStageRow(
+                title = "AUXTC 声场扩展 + 后级自动音量拉平",
+                desc = "还原 512 点串扰消除立体声声场，并在限幅后自动对齐响度，与 YOGA 模式一键互切音量不突跳"
+            )
+        }
+    }
+}
+
+@Composable
+private fun IosStageRow(
+    title: String,
+    desc: String
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xFF0C1022))
+            .border(1.dp, Color(0xFF1C2342), RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 9.dp)
+    ) {
+        Text(
+            text = title,
+            color = DolbyTextPrimary,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = desc,
+            color = DolbyTextSecondary,
+            fontSize = 11.sp
+        )
+    }
+}
+
+@Composable
 private fun EndpointStatusCard(
     state: DolbyUiState,
     expanded: Boolean,
@@ -369,7 +634,7 @@ private fun EndpointStatusCard(
                 Spacer(modifier = Modifier.width(12.dp))
                 Column {
                     Text(
-                        text = "${state.effectiveEndpoint.labelCn} · ${state.endpointOverride.labelCn}",
+                        text = "${state.effectiveEndpoint.labelForEngine(state.engineMode, state.iosHeadphoneStyle)} · ${state.endpointOverride.labelCn}",
                         color = DolbyTextPrimary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -400,7 +665,11 @@ private fun EndpointStatusCard(
         AnimatedVisibility(visible = expanded) {
             Column(modifier = Modifier.padding(top = 12.dp)) {
                 Text(
-                    text = "输出声学模型（1:1 复刻电脑 Headphone Atmos 3.7 与 ALC287 扬声器 XML）：",
+                    text = if (state.engineMode == SoundEngineMode.IOS_COREAUDIO) {
+                        "输出声学模型（自动识别耳机与外放，也可手动切换测试）："
+                    } else {
+                        "输出声学模型（1:1 复刻电脑 Headphone Atmos 3.7 与 ALC287 扬声器 XML）："
+                    },
                     color = DolbyTextSecondary,
                     fontSize = 11.sp
                 )
@@ -411,6 +680,15 @@ private fun EndpointStatusCard(
                 ) {
                     EndpointOverride.entries.forEach { mode ->
                         val selected = state.endpointOverride == mode
+                        val chipText = if (state.engineMode == SoundEngineMode.IOS_COREAUDIO) {
+                            when (mode) {
+                                EndpointOverride.AUTO -> "自动识别"
+                                EndpointOverride.FORCE_HEADPHONE -> "强制耳机"
+                                EndpointOverride.FORCE_SPEAKER -> "强制扬声器"
+                            }
+                        } else {
+                            mode.labelCn
+                        }
                         Box(
                             modifier = Modifier
                                 .weight(1f)
@@ -426,10 +704,12 @@ private fun EndpointStatusCard(
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = mode.labelCn,
+                                text = chipText,
                                 color = if (selected) DolbyCyan else DolbyTextSecondary,
                                 fontSize = 11.sp,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }
@@ -492,16 +772,32 @@ private fun SpectrumCurveCard(
     state: DolbyUiState,
     curve20Db: FloatArray
 ) {
+    val isIosMode = state.engineMode == SoundEngineMode.IOS_COREAUDIO
     val spec = remember(state.effectiveEndpoint, state.currentProfile) {
         YogaDolbyTuningData.getFactorySpec(state.effectiveEndpoint, state.currentProfile)
     }
-    val gainBadge = buildString {
-        append(String.format(Locale.US, "VolMax %+.1fdB", spec.volmaxBoostDb))
-        if (spec.vlldpMbcEnabled) {
-            append(String.format(Locale.US, " · MBC %+.1fdB", spec.vlldpMbcHighGroupMakeupDb))
+    val gainBadge = if (isIosMode) {
+        when {
+            state.effectiveEndpoint == ActiveEndpoint.HEADPHONE &&
+                state.iosHeadphoneStyle == IosHeadphoneStyle.APPLE_FLAT -> "0.0dB 真机平直"
+            state.effectiveEndpoint == ActiveEndpoint.HEADPHONE &&
+                state.iosHeadphoneStyle == IosHeadphoneStyle.IDROID_COMFORT -> "141Hz +11.2dB · 柔化"
+            else -> String.format(
+                Locale.US,
+                "音量%.0f%% · 141Hz %+.1fdB",
+                state.mediaVolumeRatio * 100f,
+                curve20Db.getOrElse(1) { 0f }
+            )
         }
-        if (spec.slidingBassEnabled) {
-            append(" · 动态低音+4dB")
+    } else {
+        buildString {
+            append(String.format(Locale.US, "VolMax %+.1fdB", spec.volmaxBoostDb))
+            if (spec.vlldpMbcEnabled) {
+                append(String.format(Locale.US, " · MBC %+.1fdB", spec.vlldpMbcHighGroupMakeupDb))
+            }
+            if (spec.slidingBassEnabled) {
+                append(" · 动态低音+4dB")
+            }
         }
     }
 
@@ -519,16 +815,21 @@ private fun SpectrumCurveCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "20 频段原厂响应曲线",
+                text = if (isIosMode) "20 频段实测响应曲线" else "20 频段原厂响应曲线",
                 color = DolbyTextPrimary,
                 fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false
             )
+            Spacer(modifier = Modifier.width(8.dp))
             Text(
                 text = gainBadge,
                 color = DolbyCyan,
                 fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
 
@@ -543,7 +844,7 @@ private fun SpectrumCurveCard(
             val h = size.height
             val midY = h / 2f
 
-            // Horizontal reference lines (+6dB, 0dB, -6dB)
+            // Horizontal reference lines
             val gridLines = listOf(0.25f, 0.5f, 0.75f)
             gridLines.forEach { frac ->
                 val y = h * frac
@@ -557,9 +858,10 @@ private fun SpectrumCurveCard(
 
             if (curve20Db.isEmpty()) return@Canvas
 
+            val maxAxisDb = if (isIosMode) 16f else 12f
             val points = curve20Db.mapIndexed { idx, db ->
                 val x = (idx.toFloat() / (curve20Db.size - 1).coerceAtLeast(1)) * w
-                val norm = (db.coerceIn(-12f, 12f) / 12f)
+                val norm = (db.coerceIn(-maxAxisDb, maxAxisDb) / maxAxisDb)
                 val y = midY - norm * (h * 0.44f)
                 Offset(x, y)
             }

@@ -7,6 +7,8 @@ import com.yoga.dolbyatmos.model.DolbyProfile
 import com.yoga.dolbyatmos.model.DolbyUiState
 import com.yoga.dolbyatmos.model.EndpointOverride
 import com.yoga.dolbyatmos.model.IeqPreset
+import com.yoga.dolbyatmos.model.IosHeadphoneStyle
+import com.yoga.dolbyatmos.model.SoundEngineMode
 import com.yoga.dolbyatmos.model.YogaDolbyTuningData
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -49,8 +51,17 @@ object DolbyRepository {
         val slot1 = loadBands(sp, "slot_1", flat10)
         val slot2 = loadBands(sp, "slot_2", flat10)
 
+        val engineMode = SoundEngineMode.fromId(
+            sp.getString("engine_mode", SoundEngineMode.YOGA_DOLBY.id) ?: SoundEngineMode.YOGA_DOLBY.id
+        )
+        val iosHpStyle = IosHeadphoneStyle.fromId(
+            sp.getString("ios_hp_style", IosHeadphoneStyle.IDROID_RAW.id) ?: IosHeadphoneStyle.IDROID_RAW.id
+        )
+
         val baseState = DolbyUiState(
             masterEnabled = sp.getBoolean("master_enabled", true),
+            engineMode = engineMode,
+            iosHeadphoneStyle = iosHpStyle,
             speakerOptimizationEnabled = sp.getBoolean("speaker_opt_enabled", true),
             excludeFromRecents = sp.getBoolean("exclude_from_recents", false),
             globalMixFallback = sp.getBoolean("global_mix_fallback", true),
@@ -134,6 +145,28 @@ object DolbyRepository {
     fun setMasterEnabled(enabled: Boolean) {
         prefs?.edit()?.putBoolean("master_enabled", enabled)?.apply()
         _state.update { it.copy(masterEnabled = enabled) }
+    }
+
+    fun setEngineMode(mode: SoundEngineMode) {
+        prefs?.edit()?.putString("engine_mode", mode.id)?.apply()
+        _state.update { it.copy(engineMode = mode) }
+    }
+
+    fun setIosHeadphoneStyle(style: IosHeadphoneStyle) {
+        prefs?.edit()?.putString("ios_hp_style", style.id)?.apply()
+        _state.update { it.copy(iosHeadphoneStyle = style) }
+    }
+
+    fun updateMediaVolumeRatio(ratio: Float) {
+        val clamped = ratio.coerceIn(0.02f, 1.0f)
+        _state.update { prev ->
+            // Match idroid_audio.c 0.002f precision so every single fine step (1/150 on vivo, 1/15 on standard Android) updates smoothly
+            if (kotlin.math.abs(prev.mediaVolumeRatio - clamped) < 0.002f) {
+                prev
+            } else {
+                prev.copy(mediaVolumeRatio = clamped)
+            }
+        }
     }
 
     fun setSpeakerOptimizationEnabled(enabled: Boolean) {

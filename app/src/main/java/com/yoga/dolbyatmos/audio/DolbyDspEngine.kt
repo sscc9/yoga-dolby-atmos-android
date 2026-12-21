@@ -1,6 +1,9 @@
 package com.yoga.dolbyatmos.audio
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -9,10 +12,13 @@ import android.media.audiofx.Virtualizer
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import androidx.core.content.ContextCompat
 import com.yoga.dolbyatmos.data.DolbyRepository
 import com.yoga.dolbyatmos.model.ActiveEndpoint
 import com.yoga.dolbyatmos.model.DolbyUiState
 import com.yoga.dolbyatmos.model.EndpointOverride
+import com.yoga.dolbyatmos.model.IosCoreAudioTuningData
+import com.yoga.dolbyatmos.model.SoundEngineMode
 import com.yoga.dolbyatmos.model.YogaDolbyTuningData
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
@@ -24,6 +30,8 @@ class DolbyDspEngine(context: Context) {
         private const val TAG = "YogaDolbyDSP"
         private const val GLOBAL_SESSION_ID = 0
         private const val EFFECT_PRIORITY = 1000
+        private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
+        private const val EXTRA_VOLUME_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE"
     }
 
     private data class SessionEffects(
@@ -44,6 +52,18 @@ class DolbyDspEngine(context: Context) {
     @Volatile
     private var connectedDeviceName: String = "手机内置扬声器"
 
+    private var lastAppliedYogaNonVolumeState: DolbyUiState? = null
+
+    private val volumeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != ACTION_VOLUME_CHANGED) return
+            val streamType = intent.getIntExtra(EXTRA_VOLUME_STREAM_TYPE, -1)
+            if (streamType == -1 || streamType == AudioManager.STREAM_MUSIC) {
+                syncCurrentMediaVolume()
+            }
+        }
+    }
+
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
             refreshOutputDeviceAndReapply()
@@ -56,8 +76,18 @@ class DolbyDspEngine(context: Context) {
 
     fun start() {
         refreshOutputDeviceStateOnly()
+        syncCurrentMediaVolume()
         publishRuntimeStatus()
         audioManager.registerAudioDeviceCallback(deviceCallback, mainHandler)
+        try {
+            ContextCompat.registerReceiver(
+                appContext,
+                volumeReceiver,
+                IntentFilter(ACTION_VOLUME_CHANGED),
+                ContextCompat.RECEIVER_EXPORTED
+            )
+        } catch (_: Throwable) {
+        }
         applyState(DolbyRepository.state.value)
     }
 
@@ -66,7 +96,20 @@ class DolbyDspEngine(context: Context) {
             audioManager.unregisterAudioDeviceCallback(deviceCallback)
         } catch (_: Exception) {
         }
+        try {
+            appContext.unregisterReceiver(volumeReceiver)
+        } catch (_: Throwable) {
+        }
         releaseAllSessions()
+    }
+
+    private fun syncCurrentMediaVolume() {
+        try {
+            val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(0)
+            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            DolbyRepository.updateMediaVolumeRatio(cur.toFloat() / maxVol.toFloat())
+        } catch (_: Throwable) {
+        }
     }
 
     fun onSessionOpened(sessionId: Int) {
@@ -82,13 +125,28 @@ class DolbyDspEngine(context: Context) {
 
     @Synchronized
     fun forceRebindAll() {
+        lastAppliedYogaNonVolumeState = null
         releaseAllSessions()
         refreshOutputDeviceStateOnly()
+        syncCurrentMediaVolume()
         applyState(DolbyRepository.state.value)
     }
 
     @Synchronized
     fun applyState(state: DolbyUiState) {
+        if (state.engineMode == SoundEngineMode.YOGA_DOLBY) {
+            val normalizedYoga = state.copy(mediaVolumeRatio = 0f)
+            val knownIds = DolbyRepository.activeSessions.value.keys.filter { it > 0 }
+            val allAttached = knownIds.all { sessionEffectsMap.containsKey(it) } &&
+                (!state.globalMixFallback || knownIds.isNotEmpty() || sessionEffectsMap.containsKey(GLOBAL_SESSION_ID))
+            if (lastAppliedYogaNonVolumeState == normalizedYoga && allAttached) {
+                return
+            }
+            lastAppliedYogaNonVolumeState = normalizedYoga
+        } else {
+            lastAppliedYogaNonVolumeState = null
+        }
+
         if (!state.masterEnabled) {
             for (sid in sessionEffectsMap.keys) {
                 applyStateToSession(sid, state)
@@ -244,6 +302,11 @@ class DolbyDspEngine(context: Context) {
             state.effectiveEndpoint
         }
 
+        if (state.engineMode == SoundEngineMode.IOS_COREAUDIO) {
+            applyIosCoreAudioToSession(sessionId, holder, state, activeEndpoint)
+            return
+        }
+
         val spec = YogaDolbyTuningData.getFactorySpec(activeEndpoint, state.currentProfile)
         val regHighDb = YogaDolbyTuningData.getRegulatorHighDb(activeEndpoint, state.currentProfile)
         val regLowDb = YogaDolbyTuningData.getRegulatorLowDb(activeEndpoint, state.currentProfile)
@@ -385,6 +448,105 @@ class DolbyDspEngine(context: Context) {
                 }
             } catch (e: Throwable) {
                 Log.w(TAG, "Failed updating Virtualizer on session $sessionId: ${e.message}")
+            }
+        }
+    }
+
+    private fun applyIosCoreAudioToSession(
+        sessionId: Int,
+        holder: SessionEffects,
+        state: DolbyUiState,
+        activeEndpoint: ActiveEndpoint
+    ) {
+        holder.dp?.let { dp ->
+            try {
+                if (!state.masterEnabled) {
+                    dp.enabled = false
+                } else {
+                    dp.setInputGainAllChannelsTo(0f)
+
+                    // Stage A: 20-Band PreEQ (32-bit Float measured iOS 27.2.1 / iPhone 14 AID8008 transfer curve)
+                    val iosPreEqDb = IosCoreAudioTuningData.computeIos20BandDb(state, activeEndpoint)
+                    val preEq = DynamicsProcessing.Eq(true, true, YogaDolbyTuningData.BAND_COUNT)
+                    for (i in 0 until YogaDolbyTuningData.BAND_COUNT) {
+                        val cutoff = YogaDolbyTuningData.BAND_CUTOFFS_HZ[i]
+                        preEq.setBand(i, DynamicsProcessing.EqBand(true, cutoff, iosPreEqDb[i]))
+                    }
+                    dp.setPreEqAllChannelsTo(preEq)
+
+                    // Stage B: 20-Band MBC (PreEQ-threshold-compensated AUMeisterStueck 5ms/55ms dynamic compressor)
+                    val mbc = DynamicsProcessing.Mbc(true, true, YogaDolbyTuningData.BAND_COUNT)
+                    for (i in 0 until YogaDolbyTuningData.BAND_COUNT) {
+                        val cutoff = YogaDolbyTuningData.BAND_CUTOFFS_HZ[i]
+                        val z = IosCoreAudioTuningData.getMbcBandSpec(
+                            bandIndex = i,
+                            preEqGainDb = iosPreEqDb[i],
+                            activeEndpoint = activeEndpoint,
+                            hpStyle = state.iosHeadphoneStyle,
+                            volumeRatio = state.mediaVolumeRatio
+                        )
+                        mbc.setBand(
+                            i,
+                            DynamicsProcessing.MbcBand(
+                                true,
+                                cutoff,
+                                z.attackMs,
+                                z.releaseMs,
+                                z.ratio,
+                                z.thresholdDb,
+                                6.0f,
+                                -90f,
+                                1.0f,
+                                0f,
+                                z.makeupDb
+                            )
+                        )
+                    }
+                    dp.setMbcAllChannelsTo(mbc)
+
+                    // Stage C: AUControlFreak true-peak limiter (-0.2 dBFS) + K-weighted post-limiter level match
+                    val postMatchDb = IosCoreAudioTuningData.getPostLevelMatchDb(
+                        activeEndpoint = activeEndpoint,
+                        hpStyle = state.iosHeadphoneStyle,
+                        volumeRatio = state.mediaVolumeRatio
+                    )
+                    val limiter = DynamicsProcessing.Limiter(
+                        true,
+                        true,
+                        0,
+                        1.0f,
+                        50.0f,
+                        20.0f,
+                        -0.2f,
+                        postMatchDb
+                    )
+                    dp.setLimiterAllChannelsTo(limiter)
+
+                    if (!dp.enabled) {
+                        dp.enabled = true
+                    }
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "Failed updating iOS CoreAudio DP on session $sessionId: ${e.message}")
+            }
+        }
+
+        holder.virtualizer?.let { virt ->
+            try {
+                val strength = IosCoreAudioTuningData.getVirtualizerStrength(activeEndpoint, state.iosHeadphoneStyle)
+                val shouldEnable = state.masterEnabled && strength > 0
+                if (!shouldEnable) {
+                    virt.enabled = false
+                } else {
+                    if (virt.strengthSupported) {
+                        virt.setStrength(strength)
+                    }
+                    if (!virt.enabled) {
+                        virt.enabled = true
+                    }
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "Failed updating iOS AUXTC Virtualizer on session $sessionId: ${e.message}")
             }
         }
     }
