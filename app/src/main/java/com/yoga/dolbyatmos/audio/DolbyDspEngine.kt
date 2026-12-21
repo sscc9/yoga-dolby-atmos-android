@@ -13,10 +13,7 @@ import android.media.AudioPlaybackConfiguration
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.Virtualizer
 import android.os.Handler
-import android.os.IBinder
-import android.os.IInterface
 import android.os.Looper
-import android.os.ParcelFileDescriptor
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.yoga.dolbyatmos.data.DolbyRepository
@@ -81,9 +78,6 @@ class DolbyDspEngine(context: Context) {
 
     @Volatile
     private var startedSessionIds: Set<Int> = emptySet()
-
-    @Volatile
-    private var cachedAudioBinder: IBinder? = null
 
     private val uidPackageCache = ConcurrentHashMap<Int, String>()
     private val scanExecutor = Executors.newSingleThreadScheduledExecutor()
@@ -164,24 +158,6 @@ class DolbyDspEngine(context: Context) {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    private fun resolveAudioServiceBinder(): IBinder? {
-        cachedAudioBinder?.let { if (it.isBinderAlive) return it }
-        return try {
-            val smClass = Class.forName("android.os.ServiceManager")
-            val getService = smClass.getMethod("getService", String::class.java)
-            (getService.invoke(null, "audio") as? IBinder)?.also { cachedAudioBinder = it }
-        } catch (_: Throwable) {
-            try {
-                val getService = AudioManager::class.java.getDeclaredMethod("getService")
-                getService.isAccessible = true
-                val iface = getService.invoke(null) as? IInterface
-                iface?.asBinder()?.also { cachedAudioBinder = it }
-            } catch (_: Throwable) {
-                null
-            }
-        }
-    }
-
     private fun resolvePackageForUid(uid: Int): String {
         uidPackageCache[uid]?.let { return it }
         val resolved = try {
@@ -213,37 +189,29 @@ class DolbyDspEngine(context: Context) {
 
     private fun scanActiveSessionsViaDump() {
         if (!hasDumpPermission()) return
-        val binder = resolveAudioServiceBinder() ?: return
 
         val configLines = ArrayList<String>(24)
         try {
-            val pipe = ParcelFileDescriptor.createPipe()
-            val readPfd = pipe[0]
-            val writePfd = pipe[1]
-            val readerThread = Thread {
-                try {
-                    ParcelFileDescriptor.AutoCloseInputStream(readPfd).bufferedReader().useLines { seq ->
-                        seq.forEach { line ->
-                            if (line.contains("AudioPlaybackConfiguration ")) {
-                                configLines.add(line)
-                            }
+            val proc = ProcessBuilder("/system/bin/dumpsys", "audio")
+                .redirectErrorStream(true)
+                .start()
+            try {
+                proc.inputStream.bufferedReader().useLines { seq ->
+                    seq.forEach { line ->
+                        if (line.contains("AudioPlaybackConfiguration ")) {
+                            configLines.add(line)
                         }
                     }
-                } catch (_: Throwable) {
                 }
-            }
-            readerThread.start()
-            try {
-                binder.dump(writePfd.fileDescriptor, emptyArray())
+                proc.waitFor(1500L, TimeUnit.MILLISECONDS)
             } finally {
                 try {
-                    writePfd.close()
+                    proc.destroy()
                 } catch (_: Throwable) {
                 }
             }
-            readerThread.join(1200L)
         } catch (e: Throwable) {
-            Log.w(TAG, "AudioService dump scan skipped: ${e.message}")
+            Log.w(TAG, "AudioService dumpsys scan skipped: ${e.message}")
             return
         }
 
