@@ -12,8 +12,8 @@ android {
         applicationId = "com.yoga.dolbyatmos"
         minSdk = 28
         targetSdk = 35
-        versionCode = 9
-        versionName = "1.3.2-PureIOS27"
+        versionCode = 10
+        versionName = "1.3.3-PureIOS27"
 
         vectorDrawables {
             useSupportLibrary = true
