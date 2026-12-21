@@ -48,21 +48,21 @@ jobs:
       - name: Prepare Dist Artifacts
         run: |
           mkdir -p output-apk
-          cp app/build/outputs/apk/release/app-release.apk output-apk/IOSCoreAudio-v1.3.1-PureIOS27-Release-Signed.apk
-          cp app/build/outputs/apk/debug/app-debug.apk output-apk/IOSCoreAudio-v1.3.1-PureIOS27-Debug.apk
+          cp app/build/outputs/apk/release/app-release.apk output-apk/IOSCoreAudio-v1.3.2-PureIOS27-Release-Signed.apk
+          cp app/build/outputs/apk/debug/app-debug.apk output-apk/IOSCoreAudio-v1.3.2-PureIOS27-Debug.apk
           ls -lh output-apk/
 
       - name: Upload Signed APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: IOSCoreAudio-APK-v1.3.1
+          name: IOSCoreAudio-APK-v1.3.2
           path: output-apk/*.apk
 
       - name: Create or Update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create v1.3.1 output-apk/*.apk \
-            --title "iOS 27 原厂外放音效纯粹版 (插耳机默认自动关闭 · 32-bit无损测绘 · 安卓17零爆音) v1.3.1" \
-            --notes "1. 插耳机默认自动关闭音效（直通原声），拔掉耳机自动恢复 iOS 27 外放音效； 2. 内置苹果原厂 -9.5 dB 前置无损动态余量，彻底释放外放 141Hz +12.8dB 低音弹性与人声纯净度； 3. 安卓 17 独立会话播放态挂载 + -65dB 静音音量同步握手，零爆音全应用生效。" \
-            || gh release upload v1.3.1 output-apk/*.apk --clobber
+          gh release create v1.3.2 output-apk/*.apk \
+            --title "iOS 27 原厂外放音效纯粹版 (-9.5dB原厂余量 · 强行停止重开零爆音) v1.3.2" \
+            --notes "1. 保持苹果原厂 -9.5 dB 无损数字动态余量与插耳机默认自动关闭； 2. 修复安卓 17 autoPublicVolumeApiHardening (CONTROL_AUDIO) 在强行停止后冷启动前 200ms 拦截微步音量同步导致的重开爆音问题，新增真实音量回读校验与静音等待重试机制。" \
+            || gh release upload v1.3.2 output-apk/*.apk --clobber

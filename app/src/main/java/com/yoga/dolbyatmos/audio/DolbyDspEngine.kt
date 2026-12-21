@@ -624,26 +624,39 @@ class DolbyDspEngine(context: Context) {
             }
             val nudgeVol = if (targetVol > 0) targetVol - 1 else (targetVol + 1).coerceAtMost(maxVol)
 
-            // Step 1 (+30ms): ensure AudioOut_15 mixer thread is awake with active track, then nudge 1/150 fine step
-            HandlerCompat.postDelayed(mainHandler, {
-                try {
-                    val liveNow = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-                    if (liveNow == targetVol) {
-                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, nudgeVol, 0)
-                    }
-                } catch (_: Throwable) {
-                }
-            }, HANDSHAKE_TOKEN, 30L)
+            attemptVolumeNudge(targetVol = targetVol, nudgeVol = nudgeVol, attempt = 0)
+        }
+    }
 
-            // Step 2 (+100ms, >1.5 DEEP_BUFFER 40ms cycles later): restore exact targetVol so EffectChain locks PortVol
+    private fun attemptVolumeNudge(targetVol: Int, nudgeVol: Int, attempt: Int) {
+        HandlerCompat.postDelayed(mainHandler, {
+            var nudgedOk = false
+            try {
+                val liveBefore = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                if (liveBefore != targetVol) {
+                    nudgedOk = true
+                } else {
+                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, nudgeVol, 0)
+                    val liveAfter = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                    nudgedOk = (liveAfter != targetVol)
+                }
+            } catch (_: Throwable) {
+            }
+
+            if (!nudgedOk && attempt < 5) {
+                attemptVolumeNudge(targetVol = targetVol, nudgeVol = nudgeVol, attempt = attempt + 1)
+                return@postDelayed
+            }
+
+            // Wait 75ms (> 1.5 DEEP_BUFFER 40ms cycles) so AudioOut_15 processes nudgeVol, then restore exact targetVol
             HandlerCompat.postDelayed(mainHandler, {
                 try {
                     audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
                 } catch (_: Throwable) {
                 }
-            }, HANDSHAKE_TOKEN, 100L)
+            }, HANDSHAKE_TOKEN, 75L)
 
-            // Step 3 (+155ms): soft intermediate fade-in (-22 dB) after PortVol is 100% latched in libdynproc
+            // Wait 135ms after nudge so targetVol is 100% latched into EffectChain, then soft intermediate fade-in (-22 dB)
             HandlerCompat.postDelayed(mainHandler, {
                 suppressVolumeCallback = false
                 for (holder in sessionEffectsMap.values) {
@@ -654,14 +667,14 @@ class DolbyDspEngine(context: Context) {
                         }
                     }
                 }
-            }, HANDSHAKE_TOKEN, 155L)
+            }, HANDSHAKE_TOKEN, 135L)
 
-            // Step 4 (+195ms): complete fade-in to -9.5 dB iOS lossless headroom
+            // Complete fade-in to -9.5 dB iOS lossless headroom
             HandlerCompat.postDelayed(mainHandler, {
                 handshakeRestoreVol = -1
                 finishWarmupAndApply()
-            }, HANDSHAKE_TOKEN, 195L)
-        }
+            }, HANDSHAKE_TOKEN, 180L)
+        }, HANDSHAKE_TOKEN, if (attempt == 0) 35L else 95L)
     }
 
     private fun finishWarmupAndApply() {
