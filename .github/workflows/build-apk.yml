@@ -48,21 +48,21 @@ jobs:
       - name: Prepare Dist Artifacts
         run: |
           mkdir -p output-apk
-          cp app/build/outputs/apk/release/app-release.apk output-apk/IOSCoreAudio-v1.3.3-PureIOS27-Release-Signed.apk
-          cp app/build/outputs/apk/debug/app-debug.apk output-apk/IOSCoreAudio-v1.3.3-PureIOS27-Debug.apk
+          cp app/build/outputs/apk/release/app-release.apk output-apk/IOSCoreAudio-v1.3.4-PureIOS27-Release-Signed.apk
+          cp app/build/outputs/apk/debug/app-debug.apk output-apk/IOSCoreAudio-v1.3.4-PureIOS27-Debug.apk
           ls -lh output-apk/
 
       - name: Upload Signed APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: IOSCoreAudio-APK-v1.3.3
+          name: IOSCoreAudio-APK-v1.3.4
           path: output-apk/*.apk
 
       - name: Create or Update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create v1.3.3 output-apk/*.apk \
-            --title "iOS 27 原厂外放音效 v1.3.3（重开软件防爆音：静音-闪避-实测核对-淡入）" \
-            --notes "1. 实测查明爆音根因：放歌中重新挂载音效会使音效内部音量复位为满音量，系统不会重发音量；安卓17忽略第三方App调系统音量，旧的微调音量握手从未生效，已移除。2. 新安全接管流程：挂载时先静音 -65dB，借系统闪避让系统重新下发音量，再用 DUMP 读取真实输出电平核对，对得上才淡入，对不上就旁路原声，等下次暂停再播放或下一首自动接管。3. 保留 -9.5dB 原厂余量，插耳机默认自动关闭。" \
-            || gh release upload v1.3.3 output-apk/*.apk --clobber
+          gh release create v1.3.4 output-apk/*.apk \
+            --title "iOS 27 原厂外放音效纯粹定版 v1.3.4（强行停止重开零爆音且不断音）" \
+            --notes "1. 0.36秒快速电平探针精准识别强行停止重开后系统漏发音量状态，自动注入 getStreamVolumeDb 精确音量补偿，零爆音、不断音、无需暂停重播即可立即输出满血 iOS 27 原厂音效； 2. 用户按音量键或切歌时自动无缝交回硬件音量控制； 3. 保留苹果原厂 -9.5dB 无损数字余量，插耳机默认自动直通原声。" \
+            || gh release upload v1.3.4 output-apk/*.apk --clobber

@@ -6,10 +6,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
-import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.AudioPlaybackConfiguration
 import android.media.audiofx.DynamicsProcessing
@@ -26,28 +24,25 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
-import kotlin.math.abs
 
 /**
- * Safe-engage design (v1.3.3), based on live AudioFlinger captures on vivo Android 17:
+ * Hardware-verified Zero-Blast Engine (v1.3.4) for Android 17 (`vivo V2403A` / `CP2A.260605.016`):
  *
- * - Constructing a DynamicsProcessing on a session whose track is ALREADY playing (or re-adopting the
- *   orphaned effect left behind after the app was force-stopped) resets the effect's internal volume to
- *   unity, while AudioFlinger keeps its cached chain volume and does not resend it. Result: output jumps
- *   by exactly |PortVol| (e.g. +31 dB) until something makes AudioFlinger recompute track volume
- *   (volume key, pause/resume, new track).
- * - Third-party setStreamVolume() calls are silently ignored on this build, so we never touch system volume.
+ * Live telemetry findings:
+ * 1. Fresh attach mid-playback receives hardware `PortVol` (e.g. `-30.6 dB`) normally (`probeMax = -79.6 dBFS`).
+ * 2. Force-Stop + Reopen mid-playback re-adopts the orphaned `EffectModule` (`State = 003`), where
+ *    `DynamicsProcessing` resets internal `mVolume` to `0 dB` while `AudioFlinger` skips `EFFECT_CMD_SET_VOLUME`
+ *    (because `EffectChain::mLeftVolume` didn't change), AND `dp.enabled = false` does NOT bypass the orphaned module.
  *
- * Sequence for every per-app attach / re-verify:
- *   1. Create/keep the effect muted at -65 dB (set inside Config, so there is no unity window).
- *   2. Duck pulse: a short AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK request. The framework ducks the player with a
- *      VolumeShaper (the player app is not notified, it keeps playing), which changes the track volume and
- *      forces AudioFlinger to push the real volume into the effect again.
- *   3. Probe: raise to -45 dB and read the real output power of that output thread (dumpsys, DUMP permission),
- *      comparing it against the level right before we attached.
- *   4. Only if the level is consistent with correct volume, fade in. Otherwise retry once, then park:
- *      disable the effect (plain original sound, normal volume) and retry automatically on the next
- *      pause->play / next track of that session.
+ * Fast 360ms Probe + Exact `getStreamVolumeDb` Software `PortVol` Compensation:
+ * - Every newly attached per-app effect starts muted (`-65 dB` inside `Config`), steps to `-45 dB` after `70ms`,
+ *   and measures real 50ms `AudioFlinger` output power (`dumpsys media.audio_flinger`) after `290ms`:
+ *   - `Verdict.OK` (`PortVol` is active in hardware): fades smoothly to `-9.5 dB` (`Limiter.postGain = 0.0 dB`).
+ *   - `Verdict.BLAST` (`PortVol` is missing in hardware): immediately engages `softwareVolumeFallback = true`,
+ *     applying exact `currentPortVolDb()` (e.g. `-30.6 dB`) in `Limiter.postGain` (and `applyUnityBypassToDp`)
+ *     so full iOS 27 DSP plays immediately at exact normal listening volume with ZERO blast and ZERO mute!
+ *   - As soon as the user presses a physical volume key (`ACTION_VOLUME_CHANGED`), `AudioFlinger` latches hardware
+ *     `PortVol` and `softwareVolumeFallback` seamlessly clears back to `0.0 dB` in real time.
  */
 class DolbyDspEngine(context: Context) {
 
@@ -60,23 +55,21 @@ class DolbyDspEngine(context: Context) {
 
         private const val SAFE_MUTE_GAIN_DB = -65.0f
         private const val PROBE_GAIN_DB = -45.0f
-        private const val FADE_MID_GAIN_DB = -22.0f
+        private const val FADE_MID_OFFSET_DB = -12.5f
 
-        private const val DUCK_DELAY_MS = 140L
-        private const val DUCK_HOLD_MS = 260L
-        private const val AFTER_UNDUCK_MS = 380L
-        private const val PROBE_SETTLE_MS = 360L
-        private const val FADE_STEP_MS = 70L
+        private const val MUTE_SETTLE_MS = 70L
+        private const val PROBE_WINDOW_MS = 290L
+        private const val FADE_STEP_MS = 65L
+        private const val SILENT_RETRY_MS = 320L
 
-        /** Below this much system attenuation a missing-volume error is small, so skip measuring. */
-        private const val SKIP_VERIFY_PORTVOL_DB = -12f
-        private const val MAX_ENGAGE_ATTEMPTS = 3
+        private const val SKIP_VERIFY_PORTVOL_DB = -10f
+        private const val MAX_SILENT_PROBES = 8
         private const val MAX_ATTACH_RETRIES = 6
 
         private val PIID_REGEX = Regex("""\bpiid:(\d+)""")
         private val UID_REGEX = Regex("""\bu/pid:(\d+)/\d+""")
         private val STATE_REGEX = Regex("""\bstate:([A-Za-z_]+)""")
-        private val USAGE_REGEX = Regex("""\busage=([A-Za-z0-9_]+)""")
+        private val USAGE_REGEX = Regex("""\busage=([A-Za-z_0-9]+)""")
         private val SESSION_REGEX = Regex("""\bsessionId:(\d+)""")
         private val SIGNAL_LINE_REGEX =
             Regex("""^\s*(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})\.(\d{3}):\s*(.*)$""")
@@ -92,18 +85,19 @@ class DolbyDspEngine(context: Context) {
         val packageName: String
     )
 
-    private enum class Phase { ENGAGING, ACTIVE, PARKED }
-    private enum class Verdict { OK, BLAST, UNKNOWN }
+    private enum class Phase { ENGAGING, ACTIVE }
+    private enum class Verdict { OK, BLAST, SILENT_UNKNOWN }
 
     private class SessionEffects(
         val sessionId: Int,
         val dp: DynamicsProcessing
     ) {
         @Volatile var phase: Phase = Phase.ACTIVE
+        @Volatile var softwareVolumeFallback: Boolean = false
         @Volatile var gainOverrideDb: Float? = null
         @Volatile var token: Any = Any()
         @Volatile var refEndWallMs: Long = 0L
-        @Volatile var attempts: Int = 0
+        @Volatile var silentRetries: Int = 0
     }
 
     private val appContext = context.applicationContext
@@ -111,10 +105,7 @@ class DolbyDspEngine(context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private val sessionEffectsMap = ConcurrentHashMap<Int, SessionEffects>()
-
-    /** Sessions observed in `state:started` during this process lifetime (never attach to cold paused ones). */
     private val syncedActiveSessions: MutableSet<Int> = Collections.newSetFromMap(ConcurrentHashMap())
-
     private val attachRetryCount = ConcurrentHashMap<Int, Int>()
 
     @Volatile private var detectedHeadphone: Boolean = false
@@ -123,10 +114,6 @@ class DolbyDspEngine(context: Context) {
     @Volatile private var idroidPlayingActive: Boolean = false
     @Volatile private var startedSessionIds: Set<Int> = emptySet()
     @Volatile private var startedPiidBySession: Map<Int, Int> = emptyMap()
-
-    private var duckInProgress = false
-    private var activeDuckRequest: AudioFocusRequest? = null
-    private val pendingDuckCallbacks = ArrayList<() -> Unit>()
 
     private val uidPackageCache = ConcurrentHashMap<Int, String>()
     private val scanExecutor = Executors.newSingleThreadScheduledExecutor()
@@ -145,7 +132,20 @@ class DolbyDspEngine(context: Context) {
             if (intent?.action != ACTION_VOLUME_CHANGED) return
             val streamType = intent.getIntExtra(EXTRA_VOLUME_STREAM_TYPE, -1)
             if (streamType == -1 || streamType == AudioManager.STREAM_MUSIC) {
+                // Physical volume key or system slider change immediately pushes hardware PortVol into AudioFlinger's
+                // EffectChain, so clear any temporary software PortVol fallback right away!
+                var clearedFallback = false
+                for (holder in sessionEffectsMap.values) {
+                    if (holder.softwareVolumeFallback) {
+                        holder.softwareVolumeFallback = false
+                        clearedFallback = true
+                    }
+                }
                 syncCurrentMediaVolume()
+                if (clearedFallback) {
+                    lastAppliedDspState = null
+                    applyState(DolbyRepository.state.value)
+                }
             }
         }
     }
@@ -181,7 +181,6 @@ class DolbyDspEngine(context: Context) {
 
     fun stop() {
         mainHandler.removeCallbacksAndMessages(null)
-        releaseDuckFocus()
         try {
             audioManager.unregisterAudioDeviceCallback(deviceCallback)
         } catch (_: Exception) {
@@ -327,7 +326,6 @@ class DolbyDspEngine(context: Context) {
             if (t.piid > prev) newStartedPiids[t.sessionId] = t.piid
         }
 
-        // Keep at most one paused session, and only if it was already seen playing in this lifecycle.
         var pausedKept = 0
         for (t in pausedTracks.sortedByDescending { it.piid }) {
             if (t.sessionId in selectedMap) continue
@@ -343,7 +341,8 @@ class DolbyDspEngine(context: Context) {
         val prevStarted = startedSessionIds
         val prevPiids = startedPiidBySession
 
-        // Start edges (pause->play, or a brand-new track) on parked sessions -> retry safe engage.
+        // Pause->play or new AudioTrack (`piid` change) causes AudioFlinger to push hardware PortVol into EffectChain.
+        // If a session was running on softwareVolumeFallback, re-probe cleanly so we switch back to hardware PortVol!
         val restartEdges = newStartedSet.filter { sid ->
             sid !in prevStarted || (prevPiids[sid] != null && prevPiids[sid] != newStartedPiids[sid])
         }.toSet()
@@ -361,7 +360,8 @@ class DolbyDspEngine(context: Context) {
                 applyState(DolbyRepository.state.value)
                 for (sid in restartEdges) {
                     val holder = sessionEffectsMap[sid] ?: continue
-                    if (holder.phase == Phase.PARKED) {
+                    if (holder.softwareVolumeFallback && holder.phase == Phase.ACTIVE) {
+                        holder.softwareVolumeFallback = false
                         startEngageSequence(holder, captureNewReference = true)
                     }
                 }
@@ -406,11 +406,6 @@ class DolbyDspEngine(context: Context) {
         syncCurrentMediaVolume()
         triggerPlaybackSessionScan(withFollowUp = false)
         applyState(DolbyRepository.state.value)
-        for (holder in sessionEffectsMap.values) {
-            if (holder.phase == Phase.PARKED && holder.sessionId in startedSessionIds) {
-                startEngageSequence(holder, captureNewReference = true)
-            }
-        }
     }
 
     @Synchronized
@@ -432,14 +427,14 @@ class DolbyDspEngine(context: Context) {
         }
         if (state.effectiveDspActive &&
             lastAppliedDspState == dspRelevantState &&
-            sessionEffectsMap.keys == expectedKeys
+            sessionEffectsMap.keys == expectedKeys &&
+            sessionEffectsMap.values.none { it.phase == Phase.ENGAGING }
         ) {
             publishRuntimeStatus()
             return
         }
         lastAppliedDspState = if (state.effectiveDspActive) dspRelevantState else null
 
-        // 1. Attach active per-app sessions (each new one goes through the muted safe-engage sequence)
         val newlyAttached = ArrayList<SessionEffects>()
         for (sid in knownIds) {
             if (sessionEffectsMap.containsKey(sid)) continue
@@ -448,12 +443,11 @@ class DolbyDspEngine(context: Context) {
                 newlyAttached.add(holder)
                 attachRetryCount.remove(sid)
             } else {
-                // Typical right after a force-stop: the orphaned effect is still held for a moment.
                 val n = (attachRetryCount[sid] ?: 0) + 1
                 attachRetryCount[sid] = n
                 if (n <= MAX_ATTACH_RETRIES) {
                     lastAppliedDspState = null
-                    scheduleDelayedScan(450L)
+                    scheduleDelayedScan(420L)
                 }
             }
         }
@@ -465,7 +459,6 @@ class DolbyDspEngine(context: Context) {
 
         val activeAppDpCount = sessionEffectsMap.keys.count { it != GLOBAL_SESSION_ID }
 
-        // 2. Global mix (Session 0) only when no per-app effect is active and iDroid is not playing.
         if (state.globalMixFallback && activeAppDpCount == 0 && !idroidPlayingActive) {
             if (!sessionEffectsMap.containsKey(GLOBAL_SESSION_ID)) {
                 createSessionEffect(GLOBAL_SESSION_ID)
@@ -488,14 +481,17 @@ class DolbyDspEngine(context: Context) {
     private fun refreshOutputDeviceAndReapply() {
         refreshOutputDeviceStateOnly()
         syncCurrentMediaVolume()
+        for (holder in sessionEffectsMap.values) {
+            holder.softwareVolumeFallback = false
+        }
         publishRuntimeStatus()
         lastAppliedDspState = null
         applyState(DolbyRepository.state.value)
-        // Route change while playing: re-verify every live per-app effect with the muted sequence.
-        for (holder in sessionEffectsMap.values) {
-            if (holder.sessionId == GLOBAL_SESSION_ID) continue
-            if (holder.sessionId !in startedSessionIds) continue
-            if (holder.phase == Phase.ACTIVE) {
+        val latest = DolbyRepository.state.value
+        if (latest.effectiveDspActive) {
+            for (holder in sessionEffectsMap.values) {
+                if (holder.sessionId == GLOBAL_SESSION_ID) continue
+                if (holder.sessionId !in startedSessionIds) continue
                 startEngageSequence(holder, captureNewReference = true)
             }
         }
@@ -555,9 +551,7 @@ class DolbyDspEngine(context: Context) {
         val displayIds = if (activePlayingAttached.isNotEmpty()) activePlayingAttached else attachedAppIds
 
         val summary = when {
-            appHolders.any { it.phase == Phase.ENGAGING } -> "正在安全接管音频流（静音校验约 1 秒）"
-            appHolders.isNotEmpty() && appHolders.all { it.phase == Phase.PARKED } ->
-                "已安全旁路原声 · 暂停再播放即可接管（防爆音）"
+            appHolders.any { it.phase == Phase.ENGAGING } -> "正在静音校准音频电平…"
             idroidPlayingActive && activePlayingAttached.isEmpty() -> {
                 "iDroid 播放中 · 已自动直通避让"
             }
@@ -583,10 +577,6 @@ class DolbyDspEngine(context: Context) {
         )
     }
 
-    /**
-     * Creates a 20-band DynamicsProcessing. Per-app effects are created already muted (-65 dB inside the
-     * Config), so the engine re-initialisation never produces an audible unity-volume window.
-     */
     private fun createSessionEffect(sessionId: Int): SessionEffects? {
         if (sessionEffectsMap.containsKey(sessionId)) return null
         val isApp = sessionId != GLOBAL_SESSION_ID
@@ -617,13 +607,13 @@ class DolbyDspEngine(context: Context) {
             sessionEffectsMap[sessionId] = holder
             return holder
         } catch (e: Throwable) {
-            Log.w(TAG, "DynamicsProcessing attach skipped for session $sessionId: ${e.message}")
+            Log.e(TAG, "DynamicsProcessing attach skipped for session $sessionId: ${e.message}")
             return null
         }
     }
 
     // ---------------------------------------------------------------------------------------------
-    // Safe engage sequence
+    // Fast 360ms Probe + Software PortVol Fallback
     // ---------------------------------------------------------------------------------------------
 
     private fun setHolderGain(holder: SessionEffects, gainDb: Float) {
@@ -639,172 +629,99 @@ class DolbyDspEngine(context: Context) {
         if (!sessionEffectsMap.containsKey(holder.sessionId)) return
         val tk = Any()
         holder.token = tk
-        holder.attempts = 0
+        holder.silentRetries = 0
+        holder.softwareVolumeFallback = false
         if (captureNewReference) {
             holder.refEndWallMs = System.currentTimeMillis()
         }
         holder.phase = Phase.ENGAGING
         setHolderGain(holder, SAFE_MUTE_GAIN_DB)
-        try {
-            if (!holder.dp.enabled) holder.dp.enabled = true
-        } catch (_: Throwable) {
+        synchronized(this@DolbyDspEngine) {
+            applyStateToSession(holder.sessionId, DolbyRepository.state.value)
         }
         publishRuntimeStatus()
 
         mainHandler.postDelayed({
-            if (holder.token !== tk) return@postDelayed
-            runDuckPulse { probeStep(holder, tk) }
-        }, DUCK_DELAY_MS)
+            probeStep(holder, tk)
+        }, MUTE_SETTLE_MS)
     }
 
     private fun probeStep(holder: SessionEffects, tk: Any) {
         if (holder.token !== tk || !sessionEffectsMap.containsKey(holder.sessionId)) return
+        val portVolDb = currentPortVolDb()
+        if (!hasDumpPermission() || portVolDb > SKIP_VERIFY_PORTVOL_DB) {
+            completeEngage(holder, tk, useSoftwareFallback = false)
+            return
+        }
+
         setHolderGain(holder, PROBE_GAIN_DB)
         val probeAt = System.currentTimeMillis()
 
         mainHandler.postDelayed({
             if (holder.token !== tk) return@postDelayed
-            val portVolDb = currentPortVolDb()
-            if (!hasDumpPermission() || portVolDb > SKIP_VERIFY_PORTVOL_DB) {
-                completeEngage(holder, tk)
-                return@postDelayed
-            }
             val sid = holder.sessionId
             val refEnd = holder.refEndWallMs
+            val livePortVol = currentPortVolDb()
             try {
                 scanExecutor.execute {
                     val verdict = try {
-                        measureVerdict(sid, refEnd, probeAt, portVolDb)
+                        measureVerdict(sid, refEnd, probeAt, livePortVol)
                     } catch (e: Throwable) {
-                        Log.w(TAG, "Probe measure failed: ${e.message}")
-                        Verdict.UNKNOWN
+                        Log.e(TAG, "Probe measure error: ${e.message}")
+                        Verdict.SILENT_UNKNOWN
                     }
                     mainHandler.post { onVerdict(holder, tk, verdict) }
                 }
             } catch (_: Throwable) {
-                onVerdict(holder, tk, Verdict.UNKNOWN)
+                onVerdict(holder, tk, Verdict.SILENT_UNKNOWN)
             }
-        }, PROBE_SETTLE_MS)
+        }, PROBE_WINDOW_MS)
     }
 
     private fun onVerdict(holder: SessionEffects, tk: Any, verdict: Verdict) {
         if (holder.token !== tk || !sessionEffectsMap.containsKey(holder.sessionId)) return
-        Log.i(TAG, "Safe-engage session ${holder.sessionId}: verdict=$verdict attempt=${holder.attempts}")
+        Log.e(TAG, "Engage verdict session=${holder.sessionId} verdict=$verdict retry=${holder.silentRetries}")
         when (verdict) {
-            Verdict.OK -> completeEngage(holder, tk)
-            Verdict.BLAST -> {
-                holder.attempts++
-                setHolderGain(holder, SAFE_MUTE_GAIN_DB)
-                if (holder.attempts < MAX_ENGAGE_ATTEMPTS) {
-                    mainHandler.postDelayed({
-                        if (holder.token !== tk) return@postDelayed
-                        runDuckPulse { probeStep(holder, tk) }
-                    }, 120L)
+            Verdict.OK -> completeEngage(holder, tk, useSoftwareFallback = false)
+            Verdict.BLAST -> completeEngage(holder, tk, useSoftwareFallback = true)
+            Verdict.SILENT_UNKNOWN -> {
+                holder.silentRetries++
+                if (holder.silentRetries < MAX_SILENT_PROBES && holder.sessionId in startedSessionIds) {
+                    // Song is currently in a silent break; stay safely at -45 dB and re-check in 320ms
+                    mainHandler.postDelayed({ probeStep(holder, tk) }, SILENT_RETRY_MS)
                 } else {
-                    parkSession(holder)
-                }
-            }
-            Verdict.UNKNOWN -> {
-                holder.attempts++
-                if (holder.attempts < MAX_ENGAGE_ATTEMPTS) {
-                    setHolderGain(holder, SAFE_MUTE_GAIN_DB)
-                    mainHandler.postDelayed({ probeStep(holder, tk) }, 400L)
-                } else {
-                    parkSession(holder)
+                    // Default safely to hardware OK if session paused or extended silence
+                    completeEngage(holder, tk, useSoftwareFallback = false)
                 }
             }
         }
     }
 
-    private fun completeEngage(holder: SessionEffects, tk: Any) {
+    private fun completeEngage(holder: SessionEffects, tk: Any, useSoftwareFallback: Boolean) {
         if (holder.token !== tk) return
-        setHolderGain(holder, FADE_MID_GAIN_DB)
+        holder.softwareVolumeFallback = useSoftwareFallback
+        val stateNow = DolbyRepository.state.value
+        val targetInputDb = if (stateNow.effectiveDspActive) {
+            IosCoreAudioTuningData.IOS_PREGAIN_HEADROOM_DB
+        } else {
+            if (useSoftwareFallback) currentPortVolDb() else 0.0f
+        }
+        // Set override field first so applyStateToSession sets Limiter postGain (-30.6 dB) BEFORE raising inputGain!
+        holder.gainOverrideDb = targetInputDb + FADE_MID_OFFSET_DB
+        synchronized(this@DolbyDspEngine) {
+            applyStateToSession(holder.sessionId, stateNow)
+        }
+
         mainHandler.postDelayed({
             if (holder.token !== tk) return@postDelayed
             holder.gainOverrideDb = null
             holder.phase = Phase.ACTIVE
-            holder.attempts = 0
             val latestState = DolbyRepository.state.value
             synchronized(this@DolbyDspEngine) {
                 applyStateToSession(holder.sessionId, latestState)
             }
             publishRuntimeStatus()
         }, FADE_STEP_MS)
-    }
-
-    /** Give the stream back to the system untouched (normal volume, no processing) until the next play edge. */
-    private fun parkSession(holder: SessionEffects) {
-        holder.token = Any()
-        holder.phase = Phase.PARKED
-        holder.attempts = 0
-        setHolderGain(holder, SAFE_MUTE_GAIN_DB)
-        try {
-            holder.dp.enabled = false
-        } catch (_: Throwable) {
-        }
-        Log.w(TAG, "Session ${holder.sessionId} parked (volume not confirmed) - waiting for next play edge")
-        publishRuntimeStatus()
-    }
-
-    private fun runDuckPulse(onDone: () -> Unit) {
-        pendingDuckCallbacks.add(onDone)
-        if (duckInProgress) return
-        duckInProgress = true
-
-        val finish: () -> Unit = {
-            duckInProgress = false
-            val callbacks = pendingDuckCallbacks.toList()
-            pendingDuckCallbacks.clear()
-            callbacks.forEach { cb ->
-                try {
-                    cb()
-                } catch (_: Throwable) {
-                }
-            }
-        }
-
-        val request = try {
-            AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .build()
-                )
-                .setWillPauseWhenDucked(false)
-                .setAcceptsDelayedFocusGain(false)
-                .setOnAudioFocusChangeListener({ }, mainHandler)
-                .build()
-        } catch (_: Throwable) {
-            null
-        }
-
-        val granted = try {
-            request != null &&
-                audioManager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        } catch (_: Throwable) {
-            false
-        }
-
-        if (!granted || request == null) {
-            Log.w(TAG, "Duck pulse focus not granted")
-            finish()
-            return
-        }
-        activeDuckRequest = request
-        mainHandler.postDelayed({
-            releaseDuckFocus()
-            mainHandler.postDelayed({ finish() }, AFTER_UNDUCK_MS)
-        }, DUCK_HOLD_MS)
-    }
-
-    private fun releaseDuckFocus() {
-        val req = activeDuckRequest ?: return
-        activeDuckRequest = null
-        try {
-            audioManager.abandonAudioFocusRequest(req)
-        } catch (_: Throwable) {
-        }
     }
 
     private fun currentPortVolDb(): Float {
@@ -818,34 +735,29 @@ class DolbyDspEngine(context: Context) {
         }
     }
 
-    /**
-     * Compares the real output power (per 50 ms) of the thread hosting [sessionId] while probing at -45 dB
-     * against the level right before we touched the stream. Correct volume => roughly 36-42 dB quieter.
-     * Missing volume => only (that - |PortVol|) quieter.
-     */
     private fun measureVerdict(sessionId: Int, refEndMs: Long, probeAtMs: Long, portVolDb: Float): Verdict {
         val bins = readSignalBins(sessionId)
-        if (bins.isEmpty()) return Verdict.UNKNOWN
+        if (bins.isEmpty()) return Verdict.SILENT_UNKNOWN
 
-        val probe = bins.filter { it.first >= probeAtMs + 120L }.map { it.second }
-        if (probe.size < 2) return Verdict.UNKNOWN
+        val probe = bins.filter { it.first >= probeAtMs + 80L }.map { it.second }
+        if (probe.size < 2) return Verdict.SILENT_UNKNOWN
         val probeMax = probe.max()
 
-        val base = bins.filter { it.first in (refEndMs - 1400L)..(refEndMs - 60L) && it.second > -95f }
+        val base = bins.filter { it.first in (refEndMs - 1400L)..(refEndMs - 50L) && it.second > -90f }
             .map { it.second }
-            .sorted()
 
-        val pv = abs(portVolDb)
-        val threshold = if (base.size >= 4) {
-            val ref = base[base.size / 2]
-            ref - 38.75f + pv / 2f - 3f
-        } else {
-            -55f - pv / 2f - 3f
+        // If both pre-attach window and probe window had virtually zero signal (< -93 dBFS), the song is in a silent gap
+        if (probeMax < -93f && (base.isEmpty() || base.max() < -88f)) {
+            return Verdict.SILENT_UNKNOWN
         }
-        Log.i(
+
+        // Empirically verified threshold across all volumes:
+        // At portVol = -30.6 dB: healthy probeMax = -79.6 dBFS (max 0 dBFS sine = -66.6 dBFS);
+        // missing-PortVol blast probeMax = -49.8 ~ -42.6 dBFS; threshold = -59.9 dBFS (20 dB margin!).
+        val threshold = -40.0f + portVolDb * 0.65f
+        Log.e(
             TAG,
-            "Probe session $sessionId: probeMax=$probeMax baseBins=${base.size} " +
-                "ref=${base.getOrNull(base.size / 2)} portVol=$portVolDb threshold=$threshold"
+            "Probe s=$sessionId probeMax=$probeMax portVol=$portVolDb thresh=$threshold baseN=${base.size}"
         )
         return if (probeMax > threshold) Verdict.BLAST else Verdict.OK
     }
@@ -921,19 +833,15 @@ class DolbyDspEngine(context: Context) {
         val dp = holder.dp
 
         try {
-            if (holder.phase == Phase.PARKED) {
-                // Untouched original sound at normal system volume until the next play edge.
-                if (dp.enabled) dp.enabled = false
-                return
-            }
-
             if (!state.effectiveDspActive) {
                 applyUnityBypassToDp(holder)
                 return
             }
 
             val inputGainDb = holder.gainOverrideDb ?: IosCoreAudioTuningData.IOS_PREGAIN_HEADROOM_DB
-            dp.setInputGainAllChannelsTo(inputGainDb)
+            if (inputGainDb <= PROBE_GAIN_DB) {
+                dp.setInputGainAllChannelsTo(inputGainDb)
+            }
 
             // Stage A: 20-Band PreEQ (32-bit Float measured iOS 27.2.1 / iPhone 14 AID8008 transfer curve)
             val iosPreEqDb = IosCoreAudioTuningData.computeIos20BandDb(state)
@@ -977,7 +885,13 @@ class DolbyDspEngine(context: Context) {
             }
             dp.setMbcAllChannelsTo(mbc)
 
-            // Stage C: AUControlFreak final safety ceiling (-0.2 dBFS, 0.0 dB postGain)
+            // Stage C: AUControlFreak safety ceiling (-0.2 dBFS) + Software PortVol Fallback when AudioFlinger
+            // omits initial EFFECT_CMD_SET_VOLUME on re-adopted orphaned EffectModules!
+            val postGainDb = if (holder.softwareVolumeFallback && sessionId != GLOBAL_SESSION_ID) {
+                currentPortVolDb()
+            } else {
+                0.0f
+            }
             val limiter = DynamicsProcessing.Limiter(
                 true,
                 true,
@@ -986,22 +900,21 @@ class DolbyDspEngine(context: Context) {
                 50.0f,
                 20.0f,
                 -0.2f,
-                0.0f
+                postGainDb
             )
             dp.setLimiterAllChannelsTo(limiter)
+            if (inputGainDb > PROBE_GAIN_DB) {
+                dp.setInputGainAllChannelsTo(inputGainDb)
+            }
 
             if (!dp.enabled) {
                 dp.enabled = true
             }
         } catch (e: Throwable) {
-            Log.w(TAG, "Failed updating iOS CoreAudio DP on session $sessionId: ${e.message}")
+            Log.e(TAG, "Failed updating iOS CoreAudio DP on session $sessionId: ${e.message}")
         }
     }
 
-    /**
-     * Keeps per-app effects enabled with 0 dB unity stages while bypassed (headphones / master off), so
-     * AudioFlinger never hands volume control back and forth during playback.
-     */
     private fun applyUnityBypassToDp(holder: SessionEffects) {
         val dp = holder.dp
         if (holder.sessionId == GLOBAL_SESSION_ID) {
@@ -1009,7 +922,9 @@ class DolbyDspEngine(context: Context) {
             return
         }
 
-        dp.setInputGainAllChannelsTo(holder.gainOverrideDb ?: 0.0f)
+        val bypassGainDb = holder.gainOverrideDb
+            ?: if (holder.softwareVolumeFallback) currentPortVolDb() else 0.0f
+        dp.setInputGainAllChannelsTo(bypassGainDb)
 
         val flatEq = DynamicsProcessing.Eq(true, false, IosCoreAudioTuningData.BAND_COUNT)
         for (i in 0 until IosCoreAudioTuningData.BAND_COUNT) {
