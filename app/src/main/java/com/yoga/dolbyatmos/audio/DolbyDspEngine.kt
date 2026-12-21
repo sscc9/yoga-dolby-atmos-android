@@ -1,16 +1,22 @@
 package com.yoga.dolbyatmos.audio
 
+import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.Virtualizer
 import android.os.Handler
+import android.os.IBinder
+import android.os.IInterface
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.yoga.dolbyatmos.data.DolbyRepository
@@ -21,6 +27,9 @@ import com.yoga.dolbyatmos.model.IosCoreAudioTuningData
 import com.yoga.dolbyatmos.model.SoundEngineMode
 import com.yoga.dolbyatmos.model.YogaDolbyTuningData
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import kotlin.math.max
 
 @Suppress("DEPRECATION")
@@ -32,7 +41,22 @@ class DolbyDspEngine(context: Context) {
         private const val EFFECT_PRIORITY = 1000
         private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
         private const val EXTRA_VOLUME_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE"
+
+        private val PIID_REGEX = Regex("""\bpiid:(\d+)""")
+        private val UID_REGEX = Regex("""\bu/pid:(\d+)/\d+""")
+        private val STATE_REGEX = Regex("""\bstate:([A-Za-z_]+)""")
+        private val USAGE_REGEX = Regex("""\busage=([A-Za-z0-9_]+)""")
+        private val SESSION_REGEX = Regex("""\bsessionId:(\d+)""")
+        private val MEDIA_USAGES = setOf("USAGE_MEDIA", "USAGE_GAME", "USAGE_UNKNOWN")
     }
+
+    private data class ParsedPlaybackTrack(
+        val piid: Int,
+        val uid: Int,
+        val sessionId: Int,
+        val state: String,
+        val packageName: String
+    )
 
     private data class SessionEffects(
         val sessionId: Int,
@@ -52,7 +76,26 @@ class DolbyDspEngine(context: Context) {
     @Volatile
     private var connectedDeviceName: String = "手机内置扬声器"
 
+    @Volatile
+    private var idroidPlayingActive: Boolean = false
+
+    @Volatile
+    private var startedSessionIds: Set<Int> = emptySet()
+
+    @Volatile
+    private var cachedAudioBinder: IBinder? = null
+
+    private val uidPackageCache = ConcurrentHashMap<Int, String>()
+    private val scanExecutor = Executors.newSingleThreadScheduledExecutor()
+    private var followUpScanFuture: ScheduledFuture<*>? = null
+
     private var lastAppliedYogaNonVolumeState: DolbyUiState? = null
+
+    private val playbackCallback = object : AudioManager.AudioPlaybackCallback() {
+        override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
+            triggerPlaybackSessionScan(withFollowUp = true)
+        }
+    }
 
     private val volumeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -79,6 +122,7 @@ class DolbyDspEngine(context: Context) {
         syncCurrentMediaVolume()
         publishRuntimeStatus()
         audioManager.registerAudioDeviceCallback(deviceCallback, mainHandler)
+        audioManager.registerAudioPlaybackCallback(playbackCallback, mainHandler)
         try {
             ContextCompat.registerReceiver(
                 appContext,
@@ -89,6 +133,7 @@ class DolbyDspEngine(context: Context) {
         } catch (_: Throwable) {
         }
         applyState(DolbyRepository.state.value)
+        triggerPlaybackSessionScan(withFollowUp = true)
     }
 
     fun stop() {
@@ -97,10 +142,180 @@ class DolbyDspEngine(context: Context) {
         } catch (_: Exception) {
         }
         try {
+            audioManager.unregisterAudioPlaybackCallback(playbackCallback)
+        } catch (_: Throwable) {
+        }
+        try {
             appContext.unregisterReceiver(volumeReceiver)
         } catch (_: Throwable) {
         }
+        try {
+            followUpScanFuture?.cancel(false)
+            scanExecutor.shutdownNow()
+        } catch (_: Throwable) {
+        }
         releaseAllSessions()
+    }
+
+    private fun hasDumpPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.DUMP
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun resolveAudioServiceBinder(): IBinder? {
+        cachedAudioBinder?.let { if (it.isBinderAlive) return it }
+        return try {
+            val smClass = Class.forName("android.os.ServiceManager")
+            val getService = smClass.getMethod("getService", String::class.java)
+            (getService.invoke(null, "audio") as? IBinder)?.also { cachedAudioBinder = it }
+        } catch (_: Throwable) {
+            try {
+                val getService = AudioManager::class.java.getDeclaredMethod("getService")
+                getService.isAccessible = true
+                val iface = getService.invoke(null) as? IInterface
+                iface?.asBinder()?.also { cachedAudioBinder = it }
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
+
+    private fun resolvePackageForUid(uid: Int): String {
+        uidPackageCache[uid]?.let { return it }
+        val resolved = try {
+            appContext.packageManager.getPackagesForUid(uid)?.firstOrNull().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        if (resolved.isNotEmpty()) {
+            uidPackageCache[uid] = resolved
+        }
+        return resolved
+    }
+
+    private fun triggerPlaybackSessionScan(withFollowUp: Boolean) {
+        if (!hasDumpPermission()) return
+        try {
+            scanExecutor.execute { scanActiveSessionsViaDump() }
+            if (withFollowUp) {
+                followUpScanFuture?.cancel(false)
+                followUpScanFuture = scanExecutor.schedule(
+                    { scanActiveSessionsViaDump() },
+                    260L,
+                    TimeUnit.MILLISECONDS
+                )
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun scanActiveSessionsViaDump() {
+        if (!hasDumpPermission()) return
+        val binder = resolveAudioServiceBinder() ?: return
+
+        val configLines = ArrayList<String>(24)
+        try {
+            val pipe = ParcelFileDescriptor.createPipe()
+            val readPfd = pipe[0]
+            val writePfd = pipe[1]
+            val readerThread = Thread {
+                try {
+                    ParcelFileDescriptor.AutoCloseInputStream(readPfd).bufferedReader().useLines { seq ->
+                        seq.forEach { line ->
+                            if (line.contains("AudioPlaybackConfiguration ")) {
+                                configLines.add(line)
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+            readerThread.start()
+            try {
+                binder.dump(writePfd.fileDescriptor, emptyArray())
+            } finally {
+                try {
+                    writePfd.close()
+                } catch (_: Throwable) {
+                }
+            }
+            readerThread.join(1200L)
+        } catch (e: Throwable) {
+            Log.w(TAG, "AudioService dump scan skipped: ${e.message}")
+            return
+        }
+
+        var foundIdroidStarted = false
+        val startedTracks = ArrayList<ParsedPlaybackTrack>()
+        val pausedTracks = ArrayList<ParsedPlaybackTrack>()
+
+        for (line in configLines) {
+            val state = STATE_REGEX.find(line)?.groupValues?.getOrNull(1).orEmpty()
+            if (state != "started" && state != "paused") continue
+
+            val sessionId = SESSION_REGEX.find(line)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            if (sessionId <= 0) continue
+
+            val uid = UID_REGEX.find(line)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            if (uid < 10000) continue
+
+            val usage = USAGE_REGEX.find(line)?.groupValues?.getOrNull(1).orEmpty()
+            if (usage.isNotEmpty() && usage !in MEDIA_USAGES) continue
+
+            val pkg = resolvePackageForUid(uid)
+            if (pkg == "com.android.systemui" || pkg.startsWith("com.yoga.dolbyatmos")) continue
+
+            if (pkg.startsWith("dev.idroid")) {
+                if (state == "started") {
+                    foundIdroidStarted = true
+                }
+                continue
+            }
+
+            val piid = PIID_REGEX.find(line)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            val track = ParsedPlaybackTrack(
+                piid = piid,
+                uid = uid,
+                sessionId = sessionId,
+                state = state,
+                packageName = pkg.ifBlank { "播放器" }
+            )
+            if (state == "started") {
+                startedTracks.add(track)
+            } else {
+                pausedTracks.add(track)
+            }
+        }
+
+        // Keep all actively playing sessions + up to 2 most recent paused sessions warm-attached
+        val selectedMap = LinkedHashMap<Int, String>()
+        val newStartedSet = LinkedHashSet<Int>()
+        for (t in startedTracks.sortedByDescending { it.piid }) {
+            selectedMap[t.sessionId] = t.packageName
+            newStartedSet.add(t.sessionId)
+        }
+        var pausedKept = 0
+        for (t in pausedTracks.sortedByDescending { it.piid }) {
+            if (t.sessionId in selectedMap) continue
+            if (pausedKept >= 2) break
+            selectedMap[t.sessionId] = t.packageName
+            pausedKept++
+        }
+
+        val prevIdroid = idroidPlayingActive
+        val prevStarted = startedSessionIds
+        idroidPlayingActive = foundIdroidStarted
+        startedSessionIds = newStartedSet
+
+        val sessionsChanged = DolbyRepository.updateDumpDetectedSessions(selectedMap)
+        if (sessionsChanged || prevIdroid != foundIdroidStarted || prevStarted != newStartedSet) {
+            mainHandler.post {
+                lastAppliedYogaNonVolumeState = null
+                applyState(DolbyRepository.state.value)
+            }
+        }
     }
 
     private fun syncCurrentMediaVolume() {
@@ -129,23 +344,33 @@ class DolbyDspEngine(context: Context) {
         releaseAllSessions()
         refreshOutputDeviceStateOnly()
         syncCurrentMediaVolume()
+        triggerPlaybackSessionScan(withFollowUp = false)
         applyState(DolbyRepository.state.value)
     }
 
     @Synchronized
     fun applyState(state: DolbyUiState) {
-        if (state.engineMode == SoundEngineMode.YOGA_DOLBY) {
-            val normalizedYoga = state.copy(mediaVolumeRatio = 0f)
-            val knownIds = DolbyRepository.activeSessions.value.keys.filter { it > 0 }
-            val allAttached = knownIds.all { sessionEffectsMap.containsKey(it) } &&
-                (!state.globalMixFallback || knownIds.isNotEmpty() || sessionEffectsMap.containsKey(GLOBAL_SESSION_ID))
-            if (lastAppliedYogaNonVolumeState == normalizedYoga && allAttached) {
-                return
-            }
-            lastAppliedYogaNonVolumeState = normalizedYoga
-        } else {
-            lastAppliedYogaNonVolumeState = null
+        val dspRelevantState = state.copy(
+            mediaVolumeRatio = if (state.engineMode == SoundEngineMode.IOS_COREAUDIO) state.mediaVolumeRatio else 0f,
+            activeSessionCount = 0,
+            attachedSessionSummary = "",
+            globalMixAttached = false,
+            enhancedDumpEnabled = false
+        )
+        val knownIds = DolbyRepository.activeSessions.value.keys.filter { it > 0 }
+        val shouldHaveGlobal = state.globalMixFallback && knownIds.isEmpty() && !idroidPlayingActive
+        val expectedKeys = buildSet {
+            addAll(knownIds)
+            if (shouldHaveGlobal) add(GLOBAL_SESSION_ID)
         }
+        if (state.masterEnabled &&
+            lastAppliedYogaNonVolumeState == dspRelevantState &&
+            sessionEffectsMap.keys == expectedKeys
+        ) {
+            publishRuntimeStatus()
+            return
+        }
+        lastAppliedYogaNonVolumeState = if (state.masterEnabled) dspRelevantState else null
 
         if (!state.masterEnabled) {
             for (sid in sessionEffectsMap.keys) {
@@ -168,8 +393,9 @@ class DolbyDspEngine(context: Context) {
 
         val activeAppDpCount = sessionEffectsMap.entries.count { it.key != GLOBAL_SESSION_ID && it.value.dp != null }
 
-        // 2. Prevent 2x double-processing: only attach Global Mix (Session 0) when no per-app DP session is active
-        if (state.globalMixFallback && activeAppDpCount == 0) {
+        // 2. Prevent 2x double-processing & auto-bypass iDroid: only attach Global Mix (Session 0)
+        //    when no per-app DP session is active AND iDroid is not actively playing.
+        if (state.globalMixFallback && activeAppDpCount == 0 && !idroidPlayingActive) {
             ensureSessionAttached(GLOBAL_SESSION_ID)
         } else {
             releaseSession(GLOBAL_SESSION_ID)
@@ -232,19 +458,26 @@ class DolbyDspEngine(context: Context) {
     }
 
     private fun publishRuntimeStatus() {
+        val dumpGranted = hasDumpPermission()
         val globalAttached = sessionEffectsMap[GLOBAL_SESSION_ID]?.dp != null
         val activeMap = DolbyRepository.activeSessions.value
         val attachedAppIds = sessionEffectsMap.keys.filter { it != GLOBAL_SESSION_ID && sessionEffectsMap[it]?.dp != null }
+        val activePlayingAttached = attachedAppIds.filter { it in startedSessionIds }
+        val displayIds = if (activePlayingAttached.isNotEmpty()) activePlayingAttached else attachedAppIds
 
         val summary = when {
-            attachedAppIds.isNotEmpty() -> {
-                val names = attachedAppIds.joinToString(", ") { sid ->
+            idroidPlayingActive && activePlayingAttached.isEmpty() -> {
+                "iDroid 播放中 · 已自动直通避让"
+            }
+            displayIds.isNotEmpty() -> {
+                val names = displayIds.joinToString(", ") { sid ->
                     val pkg = activeMap[sid].orEmpty().substringAfterLast('.')
                     if (pkg.isNotEmpty()) "$pkg(#$sid)" else "会话#$sid"
                 }
                 "独立音频流直通: $names"
             }
             globalAttached -> "全局输出混音 (Session 0)"
+            dumpGranted -> "增强捕获待命 (播放音乐即自动直通)"
             else -> "未挂载 (请在播放器均衡器菜单开启)"
         }
 
@@ -253,7 +486,8 @@ class DolbyDspEngine(context: Context) {
             deviceName = connectedDeviceName,
             globalMixAttached = globalAttached,
             sessionCount = attachedAppIds.size,
-            sessionSummary = summary
+            sessionSummary = summary,
+            enhancedDumpEnabled = dumpGranted
         )
     }
 

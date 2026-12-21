@@ -46,21 +46,21 @@ jobs:
       - name: Prepare Dist Artifacts
         run: |
           mkdir -p output-apk
-          cp app/build/outputs/apk/release/app-release.apk output-apk/YogaDolbyAtmos-v1.2.0-DualEngine-Release-Signed.apk
-          cp app/build/outputs/apk/debug/app-debug.apk output-apk/YogaDolbyAtmos-v1.2.0-DualEngine-Debug.apk
+          cp app/build/outputs/apk/release/app-release.apk output-apk/YogaDolbyAtmos-v1.2.1-DeepBufferHook-Release-Signed.apk
+          cp app/build/outputs/apk/debug/app-debug.apk output-apk/YogaDolbyAtmos-v1.2.1-DeepBufferHook-Debug.apk
           ls -lh output-apk/
 
       - name: Upload Signed APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: YogaDolbyAtmos-APK-v1.2.0
+          name: YogaDolbyAtmos-APK-v1.2.1
           path: output-apk/*.apk
 
       - name: Create or Update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create v1.2.0 output-apk/*.apk \
-            --title "YOGA 83BU 杜比原厂 + 一键 iOS 27 (iPhone 14) 纯数字无损复刻双引擎版 v1.2.0" \
-            --notes "1. 100% 零改动保留 v1.1.1 YOGA Pro 14s (83BU) 原厂杜比音效、音量自动拉平与外放去齿音锁定。 2. 新增「一键 iOS 原厂」双引擎模式：基于运行中 iOS 27.2.1 (iPhone 14 AID8008) 底层 audio.sock 48kHz/32-bit Float 纯数字无损测绘校准，完整还原 141Hz +12.5dB 低音推进、AUVariableEQV2 5锚点随手机每一格音量连续平滑渐进等响度、5ms/55ms 动态压缩、AUXTC 声场拓宽及后级响度拉平。" \
-            || gh release upload v1.2.0 output-apk/*.apk --clobber
+          gh release create v1.2.1 output-apk/*.apk \
+            --title "YOGA 83BU 杜比 + 一键 iOS 原厂双引擎 · 全应用 DEEP_BUFFER 自动直通版 v1.2.1" \
+            --notes "100% 保持 v1.1.1 YOGA 与 v1.2.0 iOS 纯数字实测声音参数零改动；新增 Wavelet 同款增强音频会话自动捕获（支持通过 ADB 授权 DUMP 后自动将 20 段主引擎挂入 QQ音乐、Chrome、B站、抖音等不发广播的 DEEP_BUFFER 会话，并自动识别避让 iDroid 防止双重叠加）。" \
+            || gh release upload v1.2.1 output-apk/*.apk --clobber

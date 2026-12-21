@@ -12,8 +12,8 @@ android {
         applicationId = "com.yoga.dolbyatmos"
         minSdk = 28
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.2.0-iOS-DualEngine"
+        versionCode = 5
+        versionName = "1.2.1-DeepBufferHook"
 
         vectorDrawables {
             useSupportLibrary = true

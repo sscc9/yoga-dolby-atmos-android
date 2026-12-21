@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.util.concurrent.ConcurrentHashMap
 
 object DolbyRepository {
 
@@ -24,7 +25,9 @@ object DolbyRepository {
     private val _state = MutableStateFlow(DolbyUiState())
     val state: StateFlow<DolbyUiState> = _state.asStateFlow()
 
-    // Active media player audio session IDs reported by Android / players
+    // Active media player audio session IDs reported via broadcast or ADB DUMP AudioService inspection
+    private val broadcastSessions = ConcurrentHashMap<Int, String>()
+    private val dumpDetectedSessions = ConcurrentHashMap<Int, String>()
     private val _activeSessions = MutableStateFlow<Map<Int, String>>(emptyMap())
     val activeSessions: StateFlow<Map<Int, String>> = _activeSessions.asStateFlow()
 
@@ -97,24 +100,33 @@ object DolbyRepository {
         )
     }
 
+    private fun rebuildMergedSessions() {
+        val merged = LinkedHashMap<Int, String>()
+        merged.putAll(broadcastSessions)
+        merged.putAll(dumpDetectedSessions)
+        _activeSessions.value = merged
+        _state.update { it.copy(activeSessionCount = merged.size) }
+    }
+
     fun registerAudioSession(sessionId: Int, packageName: String) {
         if (sessionId <= 0) return
-        _activeSessions.update { current ->
-            val updated = current.toMutableMap()
-            updated[sessionId] = packageName.ifBlank { "播放器" }
-            updated
-        }
-        _state.update { it.copy(activeSessionCount = _activeSessions.value.size) }
+        if (packageName.startsWith("dev.idroid")) return
+        broadcastSessions[sessionId] = packageName.ifBlank { "播放器" }
+        rebuildMergedSessions()
     }
 
     fun unregisterAudioSession(sessionId: Int) {
         if (sessionId <= 0) return
-        _activeSessions.update { current ->
-            val updated = current.toMutableMap()
-            updated.remove(sessionId)
-            updated
-        }
-        _state.update { it.copy(activeSessionCount = _activeSessions.value.size) }
+        broadcastSessions.remove(sessionId)
+        rebuildMergedSessions()
+    }
+
+    fun updateDumpDetectedSessions(sessions: Map<Int, String>): Boolean {
+        if (dumpDetectedSessions == sessions) return false
+        dumpDetectedSessions.clear()
+        dumpDetectedSessions.putAll(sessions)
+        rebuildMergedSessions()
+        return true
     }
 
     fun updateRuntimeHardwareStatus(
@@ -122,7 +134,8 @@ object DolbyRepository {
         deviceName: String,
         globalMixAttached: Boolean,
         sessionCount: Int,
-        sessionSummary: String
+        sessionSummary: String,
+        enhancedDumpEnabled: Boolean = _state.value.enhancedDumpEnabled
     ) {
         _state.update { prev ->
             val prevEndpoint = prev.effectiveEndpoint
@@ -131,7 +144,8 @@ object DolbyRepository {
                 connectedDeviceName = deviceName,
                 globalMixAttached = globalMixAttached,
                 activeSessionCount = sessionCount,
-                attachedSessionSummary = sessionSummary
+                attachedSessionSummary = sessionSummary,
+                enhancedDumpEnabled = enhancedDumpEnabled
             )
             val newEndpoint = updatedHw.effectiveEndpoint
             if (newEndpoint != prevEndpoint) {

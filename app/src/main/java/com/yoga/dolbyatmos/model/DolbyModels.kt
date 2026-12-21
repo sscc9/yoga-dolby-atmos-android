@@ -828,6 +828,7 @@ data class DolbyUiState(
     val activeSessionCount: Int = 0,
     val attachedSessionSummary: String = "等待音频流",
     val globalMixAttached: Boolean = false,
+    val enhancedDumpEnabled: Boolean = false,
     val currentProfile: DolbyProfile = DolbyProfile.DYNAMIC,
     val ieqPreset: IeqPreset = IeqPreset.BALANCED,
     val ieqAmount: Float = 10f,
