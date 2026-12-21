@@ -31,7 +31,7 @@ object DolbyRepository {
 
         _state.value = DolbyUiState(
             masterEnabled = sp.getBoolean("master_enabled", true),
-            bypassOnHeadphone = sp.getBoolean("bypass_on_headphone", false),
+            bypassOnHeadphone = sp.getBoolean("bypass_on_headphone_v31", true),
             excludeFromRecents = sp.getBoolean("exclude_from_recents", true),
             globalMixFallback = sp.getBoolean("global_mix_fallback", true)
         )
@@ -92,7 +92,7 @@ object DolbyRepository {
     }
 
     fun setBypassOnHeadphone(bypass: Boolean) {
-        prefs?.edit()?.putBoolean("bypass_on_headphone", bypass)?.apply()
+        prefs?.edit()?.putBoolean("bypass_on_headphone_v31", bypass)?.apply()
         _state.update { it.copy(bypassOnHeadphone = bypass) }
     }
 

@@ -199,7 +199,7 @@ private fun HeaderSection(
             Text(
                 text = when {
                     !state.masterEnabled -> "音效引擎已关闭 · 原生直通"
-                    !state.effectiveDspActive -> "耳机已自动直通原声"
+                    !state.effectiveDspActive -> "已接入耳机 · 自动直通原声"
                     else -> "32-bit 纯数字测绘 · -9.5dB 无损余量"
                 },
                 color = if (state.effectiveDspActive) DolbyCyan else DolbyTextSecondary,
@@ -348,13 +348,13 @@ private fun EndpointStatusCard(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "插耳机自动直通原声（仅外放生效）",
+                            text = "插耳机自动关闭音效（仅外放生效）",
                             color = DolbyTextPrimary,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium
                         )
                         Text(
-                            text = "默认关闭：耳机与外放同步享受 iDroid 同款澎湃低音；开启后插耳机自动暂停音效",
+                            text = "默认开启：插上耳机自动恢复原生耳机听感，拔掉耳机自动开启 iOS 27 外放音效",
                             color = DolbyTextSecondary,
                             fontSize = 11.sp
                         )
@@ -636,15 +636,15 @@ private fun IosCoreAudioCard(state: DolbyUiState) {
 
         IosStageRow(
             title = "48kHz / 32-bit Float 纯数字直采校准",
-            desc = "直接从运行中 iOS 27 (iPhone 14 AID8008) 底层 audio.sock 采集 20 段响应与动态比，外放与耳机同步生效"
+            desc = "直接从运行中 iOS 27 (iPhone 14 AID8008) 底层 audio.sock 采集 20 段外放响应与动态比，插耳机默认自动直通原声"
         )
         IosStageRow(
             title = "-9.5 dB 原厂前置无损动态余量",
-            desc = "1:1 对齐苹果 audiomxd 内部数字余量，彻底消除 0 dBFS 限幅器削顶压制，完整释放耳机与外放 141Hz +12.8dB 澎湃低音与通透人声"
+            desc = "1:1 对齐苹果 audiomxd 内部数字余量，彻底消除 0 dBFS 限幅器削顶压制，完整释放 141Hz +12.8dB 澎湃鼓点与通透人声"
         )
         IosStageRow(
             title = "AUVariableEQV2 连续渐进等响度",
-            desc = "外放随手机每一格音量按苹果 5 锚点连续平滑渐变防破音；耳机自动锁定黄金低频节点，调大音量低音依然浑厚"
+            desc = "随手机每一格音量按苹果原厂 5 锚点连续函数平滑渐变，中小音量低频丰满，大音量自动收敛防破音"
         )
         IosStageRow(
             title = "AUMeisterStueck 动态 + 安卓 17 静音防爆握手",
@@ -924,7 +924,7 @@ private fun AppSettingsDialog(
             }
 
             Text(
-                text = "已内置苹果原厂 -9.5 dB 前置无损数字余量：彻底消除 0 dBFS 限幅器削顶，外放与耳机同步释放 141Hz 原生澎湃低音。",
+                text = "已内置苹果原厂 -9.5 dB 前置无损数字余量：彻底消除 0 dBFS 限幅器削顶，外放释放 141Hz 原生澎湃低音，插耳机默认自动直通原声。",
                 color = DolbyTextSecondary.copy(alpha = 0.85f),
                 fontSize = 10.5.sp
             )

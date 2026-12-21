@@ -192,7 +192,7 @@ object IosCoreAudioTuningData {
 
 data class DolbyUiState(
     val masterEnabled: Boolean = true,
-    val bypassOnHeadphone: Boolean = false,
+    val bypassOnHeadphone: Boolean = true,
     val mediaVolumeRatio: Float = 0.3733f,
     val excludeFromRecents: Boolean = true,
     val globalMixFallback: Boolean = true,
