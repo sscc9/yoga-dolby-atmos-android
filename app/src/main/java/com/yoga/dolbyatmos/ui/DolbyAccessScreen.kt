@@ -1088,7 +1088,7 @@ private fun AdbGuideDialog(
     fun copyToClipboard(label: String, content: String, feedback: String) {
         try {
             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            cm?.setPrimaryClip(ClipData.newPlainClip(label, content))
+            cm?.setPrimaryClip(ClipData.newPlainText(label, content))
             copiedFeedback = feedback
         } catch (_: Throwable) {
         }
