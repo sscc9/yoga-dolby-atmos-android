@@ -1,5 +1,8 @@
 package com.yoga.dolbyatmos.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -14,22 +17,27 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Speaker
+import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Switch
@@ -49,6 +57,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -68,6 +78,19 @@ import com.yoga.dolbyatmos.ui.theme.DolbyTextSecondary
 import com.yoga.dolbyatmos.ui.theme.DolbyViolet
 import java.util.Locale
 
+private const val ADB_PURE_COMMANDS =
+    "adb shell pm grant com.yoga.dolbyatmos android.permission.DUMP\n" +
+    "adb shell pm grant com.yoga.dolbyatmos android.permission.POST_NOTIFICATIONS\n" +
+    "adb shell cmd deviceidle whitelist +com.yoga.dolbyatmos\n" +
+    "adb shell appops set com.yoga.dolbyatmos RUN_ANY_IN_BACKGROUND allow"
+
+private const val ADB_AI_PROMPT =
+    "我已经把安卓手机通过数据线连上电脑并打开了 USB 调试。请通过 ADB 为我手机上的「iOS 原厂音效」（包名 com.yoga.dolbyatmos）一次性授予 DUMP 音频会话增强权限与后台白名单，依次执行以下命令并确认生效：\n" +
+    "adb shell pm grant com.yoga.dolbyatmos android.permission.DUMP\n" +
+    "adb shell pm grant com.yoga.dolbyatmos android.permission.POST_NOTIFICATIONS\n" +
+    "adb shell cmd deviceidle whitelist +com.yoga.dolbyatmos\n" +
+    "adb shell appops set com.yoga.dolbyatmos RUN_ANY_IN_BACKGROUND allow"
+
 @Composable
 fun DolbyAccessScreen(
     state: DolbyUiState,
@@ -82,6 +105,7 @@ fun DolbyAccessScreen(
 ) {
     var showEndpointMenu by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
+    var showAdbGuideDialog by remember { mutableStateOf(false) }
 
     val compositeCurve = remember(state) {
         IosCoreAudioTuningData.computeIos20BandDb(state)
@@ -89,14 +113,27 @@ fun DolbyAccessScreen(
 
     if (showSettingsDialog) {
         AppSettingsDialog(
+            enhancedDumpEnabled = state.enhancedDumpEnabled,
             excludeFromRecents = state.excludeFromRecents,
             isBatteryOptimizationIgnored = isBatteryOptimizationIgnored,
             areNotificationsVisible = areNotificationsVisible,
             onDismiss = { showSettingsDialog = false },
+            onOpenAdbGuide = {
+                showSettingsDialog = false
+                showAdbGuideDialog = true
+            },
             onToggleExcludeFromRecents = onToggleExcludeFromRecents,
             onRequestIgnoreBatteryOptimization = onRequestIgnoreBatteryOptimization,
             onOpenAppDetailsSettings = onOpenAppDetailsSettings,
             onOpenNotificationSettings = onOpenNotificationSettings
+        )
+    }
+
+    if (showAdbGuideDialog) {
+        AdbGuideDialog(
+            enhancedDumpEnabled = state.enhancedDumpEnabled,
+            onRebindDsp = onRebindDsp,
+            onDismiss = { showAdbGuideDialog = false }
         )
     }
 
@@ -124,6 +161,7 @@ fun DolbyAccessScreen(
                 state = state,
                 expanded = showEndpointMenu,
                 onToggleExpand = { showEndpointMenu = !showEndpointMenu },
+                onOpenAdbGuide = { showAdbGuideDialog = true },
                 onToggleBypassOnHeadphone = {
                     DolbyRepository.setBypassOnHeadphone(it)
                 },
@@ -262,6 +300,7 @@ private fun EndpointStatusCard(
     state: DolbyUiState,
     expanded: Boolean,
     onToggleExpand: () -> Unit,
+    onOpenAdbGuide: () -> Unit,
     onToggleBypassOnHeadphone: (Boolean) -> Unit,
     onToggleGlobalMix: (Boolean) -> Unit,
     onRebindDsp: () -> Unit
@@ -339,6 +378,41 @@ private fun EndpointStatusCard(
             )
         }
 
+        // Visible prompt ONLY when ADB DUMP is not yet granted (auto-hides once granted so daily UI stays clean)
+        if (!state.enhancedDumpEnabled) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xFF231C0E))
+                    .border(1.dp, Color(0xFFFBBF24).copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                    .clickable { onOpenAdbGuide() }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "未开启 ADB 增强（QQ音乐等需一次性授权）",
+                    color = Color(0xFFFBBF24),
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "查看引导 ▸",
+                    color = DolbyCyan,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+
         AnimatedVisibility(visible = expanded) {
             Column(modifier = Modifier.padding(top = 12.dp)) {
                 Row(
@@ -407,12 +481,13 @@ private fun EndpointStatusCard(
                         .clip(RoundedCornerShape(10.dp))
                         .background(Color(0xFF0A1020))
                         .border(1.dp, DolbyBorder, RoundedCornerShape(10.dp))
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .clickable { onOpenAdbGuide() }
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "全应用深缓冲直通 (QQ音乐/浏览器/B站 + 避让iDroid)",
+                        text = "全应用深缓冲直通 (点此查看 ADB 授权命令)",
                         color = DolbyTextSecondary,
                         fontSize = 11.sp,
                         maxLines = 1,
@@ -421,7 +496,7 @@ private fun EndpointStatusCard(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = if (state.enhancedDumpEnabled) "ADB增强已激活" else "未授权DUMP",
+                        text = if (state.enhancedDumpEnabled) "ADB增强已激活 ▸" else "未授权(查看) ▸",
                         color = if (state.enhancedDumpEnabled) Color(0xFF4ADE80) else Color(0xFFFBBF24),
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -647,8 +722,8 @@ private fun IosCoreAudioCard(state: DolbyUiState) {
             desc = "随手机每一格音量按苹果原厂 5 锚点连续函数平滑渐变，中小音量低频丰满，大音量自动收敛防破音"
         )
         IosStageRow(
-            title = "AUMeisterStueck 动态 + 安卓 17 静音防爆握手",
-            desc = "还原 5ms/55ms 母带级动态压缩，并在挂载独立播放流前执行 -65dB 静音音量同步握手，根除中途切换或重连爆音"
+            title = "AUMeisterStueck 动态 + 0.36s 电平探针防爆",
+            desc = "还原 5ms/55ms 母带级动态压缩，挂载或强退重开时自动检测真实输出电平并注入精确音量兜底，零爆音且不断音"
         )
     }
 }
@@ -685,10 +760,12 @@ private fun IosStageRow(
 
 @Composable
 private fun AppSettingsDialog(
+    enhancedDumpEnabled: Boolean,
     excludeFromRecents: Boolean,
     isBatteryOptimizationIgnored: Boolean,
     areNotificationsVisible: Boolean,
     onDismiss: () -> Unit,
+    onOpenAdbGuide: () -> Unit,
     onToggleExcludeFromRecents: (Boolean) -> Unit,
     onRequestIgnoreBatteryOptimization: () -> Unit,
     onOpenAppDetailsSettings: () -> Unit,
@@ -698,11 +775,13 @@ private fun AppSettingsDialog(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(max = 620.dp)
                 .clip(RoundedCornerShape(20.dp))
                 .background(Color(0xFF12162A))
                 .border(1.dp, DolbyBorder, RoundedCornerShape(20.dp))
+                .verticalScroll(rememberScrollState())
                 .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(13.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -732,7 +811,72 @@ private fun AppSettingsDialog(
                 }
             }
 
-            // 1. Hide from Recents (Default ON)
+            // 1. ADB Enhanced Authorization Guide & One-Tap Copy
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(DolbyCardBg)
+                    .border(
+                        1.dp,
+                        if (enhancedDumpEnabled) DolbyBorder else Color(0xFFFBBF24).copy(alpha = 0.55f),
+                        RoundedCornerShape(14.dp)
+                    )
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.Terminal,
+                            contentDescription = null,
+                            tint = DolbyCyan,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "ADB 全应用增强授权引导",
+                            color = DolbyTextPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Text(
+                        text = if (enhancedDumpEnabled) "已永久激活" else "未授权",
+                        color = if (enhancedDumpEnabled) Color(0xFF4ADE80) else Color(0xFFFBBF24),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Text(
+                    text = "换手机或重装后若忘记如何授权，点此查看完整步骤，支持一键复制 ADB 命令或直接复制发给任意 AI 助手的指令。",
+                    color = DolbyTextSecondary,
+                    fontSize = 11.sp
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFF0B1324))
+                        .border(1.dp, DolbyCyan.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                        .clickable { onOpenAdbGuide() }
+                        .padding(vertical = 9.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "打开 ADB 授权教程与一键复制",
+                        color = DolbyCyan,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
+            // 2. Hide from Recents (Default ON)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -779,7 +923,7 @@ private fun AppSettingsDialog(
                 )
             }
 
-            // 2. Battery Optimization & vivo Background Power
+            // 3. Battery Optimization & vivo Background Power
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -862,7 +1006,7 @@ private fun AppSettingsDialog(
                 }
             }
 
-            // 3. Notification Bar Visibility
+            // 4. Notification Bar Visibility
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -928,6 +1072,257 @@ private fun AppSettingsDialog(
                 color = DolbyTextSecondary.copy(alpha = 0.85f),
                 fontSize = 10.5.sp
             )
+        }
+    }
+}
+
+@Composable
+private fun AdbGuideDialog(
+    enhancedDumpEnabled: Boolean,
+    onRebindDsp: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    var copiedFeedback by remember { mutableStateOf("") }
+
+    fun copyToClipboard(label: String, content: String, feedback: String) {
+        try {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainClip(label, content))
+            copiedFeedback = feedback
+        } catch (_: Throwable) {
+        }
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 630.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(Color(0xFF12162A))
+                .border(1.dp, DolbyBorder, RoundedCornerShape(20.dp))
+                .verticalScroll(rememberScrollState())
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Rounded.Terminal,
+                        contentDescription = null,
+                        tint = DolbyCyan,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "ADB 全应用增强授权指南",
+                        color = DolbyTextPrimary,
+                        fontSize = 15.5.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFF1E2440))
+                        .clickable { onDismiss() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "关闭",
+                        tint = DolbyTextSecondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+
+            // Live Status Banner
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (enhancedDumpEnabled) Color(0xFF0B241A) else Color(0xFF231C0E))
+                    .border(
+                        1.dp,
+                        if (enhancedDumpEnabled) Color(0xFF4ADE80).copy(alpha = 0.45f)
+                        else Color(0xFFFBBF24).copy(alpha = 0.45f),
+                        RoundedCornerShape(10.dp)
+                    )
+                    .padding(horizontal = 12.dp, vertical = 9.dp)
+            ) {
+                Text(
+                    text = if (enhancedDumpEnabled) {
+                        "当前状态：已激活（拔掉数据线、重启手机均永久有效）"
+                    } else {
+                        "当前状态：未授权（QQ音乐/网易云等深缓冲播放器需授权一次）"
+                    },
+                    color = if (enhancedDumpEnabled) Color(0xFF4ADE80) else Color(0xFFFBBF24),
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
+            // Step-by-step instructions
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(DolbyCardBg)
+                    .border(1.dp, DolbyBorder, RoundedCornerShape(12.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                Text(
+                    text = "为什么需要授权？",
+                    color = DolbyTextPrimary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "QQ 音乐、网易云等播放器采用省电深缓冲专线（DEEP_BUFFER），物理绕过了安卓普通全局混音。免 Root 下只需授予一次系统 DUMP 读取权限，软件即可自动捕获全手机所有播放器的音频通道。",
+                    color = DolbyTextSecondary,
+                    fontSize = 11.sp
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "操作步骤（全程 1 分钟，仅需做一次）：",
+                    color = DolbyTextPrimary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "1. 手机打开「设置 → 关于手机 → 软件信息 → 连点 7 次版本号」开启开发者选项；\n" +
+                        "2. 返回进入「系统管理/更多设置 → 开发者选项」，打开「USB 调试」，用数据线连接电脑并在手机弹窗点允许；\n" +
+                        "3. 最简单方式：点下方「复制发给 AI 助手的指令」，粘贴到电脑任意支持命令行的 AI 对话中让它自动执行；或点「复制纯 ADB 命令」自己在电脑终端运行；\n" +
+                        "4. 授权写死在系统中，完成后直接拔线即可，关机重启永不失效（仅卸载重装本软件后需再运行一次）。",
+                    color = DolbyTextSecondary,
+                    fontSize = 11.sp
+                )
+            }
+
+            // Command Box
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xFF080B16))
+                    .border(1.dp, Color(0xFF1E294B), RoundedCornerShape(12.dp))
+                    .padding(11.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = "ADB 授权命令（包名 com.yoga.dolbyatmos）：",
+                    color = DolbyCyan,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = ADB_PURE_COMMANDS,
+                    color = Color(0xFFD6E4FF),
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    lineHeight = 14.5.sp
+                )
+            }
+
+            if (copiedFeedback.isNotEmpty()) {
+                Text(
+                    text = copiedFeedback,
+                    color = Color(0xFF4ADE80),
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
+            // Copy AI Prompt Button (Primary - tailored for new AI conversations!)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(Brush.horizontalGradient(listOf(DolbyCyan, DolbyBlue)))
+                    .clickable {
+                        copyToClipboard(
+                            label = "ADB_AI_Prompt",
+                            content = ADB_AI_PROMPT,
+                            feedback = "已复制 AI 助手指令！直接粘贴到新对话发给 AI 即可自动完成授权。"
+                        )
+                    }
+                    .padding(vertical = 10.dp, horizontal = 12.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ContentCopy,
+                    contentDescription = null,
+                    tint = Color(0xFF04131D),
+                    modifier = Modifier.size(15.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "复制发给 AI 助手的一键指令（推荐）",
+                    color = Color(0xFF04131D),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            // Copy Raw ADB Command + Refresh Status Row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFF0B1324))
+                        .border(1.dp, DolbyCyan.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                        .clickable {
+                            copyToClipboard(
+                                label = "ADB_Commands",
+                                content = ADB_PURE_COMMANDS,
+                                feedback = "已复制纯 ADB 命令，可在电脑 PowerShell / CMD 中直接粘贴执行。"
+                            )
+                        }
+                        .padding(vertical = 9.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "复制纯 ADB 命令",
+                        color = DolbyCyan,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFF0B1324))
+                        .border(1.dp, DolbyBorder, RoundedCornerShape(10.dp))
+                        .clickable {
+                            onRebindDsp()
+                            copiedFeedback = "已触发重新检测状态（看上方状态栏是否变为绿色已激活）。"
+                        }
+                        .padding(vertical = 9.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "授权后点此检测",
+                        color = DolbyTextPrimary,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
         }
     }
 }

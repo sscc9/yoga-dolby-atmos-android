@@ -9,5 +9,6 @@
 .externalNativeBuild/
 .cxx/
 *.jks
+!app/release-keystore.jks
 *.keystore
 dist/

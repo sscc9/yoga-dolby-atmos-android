@@ -22,7 +22,7 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Generate Release Signing Keystore
+      - name: Ensure Persistent Release Signing Keystore
         run: |
           if [ ! -f app/release-keystore.jks ]; then
             keytool -genkeypair -v \
@@ -35,6 +35,11 @@ jobs:
               -storepass yogadolby83bu \
               -keypass yogadolby83bu \
               -dname "CN=YogaDolbyAtmos, OU=AudioDSP, O=YogaCustom, L=CN, S=CN, C=CN"
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add -f app/release-keystore.jks
+            git commit -m "chore: persist fixed release keystore so APK upgrades preserve ADB permissions [skip ci]"
+            git push origin HEAD:main
           fi
 
       - name: Setup Gradle 8.10.2
@@ -48,21 +53,21 @@ jobs:
       - name: Prepare Dist Artifacts
         run: |
           mkdir -p output-apk
-          cp app/build/outputs/apk/release/app-release.apk output-apk/IOSCoreAudio-v1.3.4-PureIOS27-Release-Signed.apk
-          cp app/build/outputs/apk/debug/app-debug.apk output-apk/IOSCoreAudio-v1.3.4-PureIOS27-Debug.apk
+          cp app/build/outputs/apk/release/app-release.apk output-apk/IOSCoreAudio-v1.3.5-PureIOS27-Release-Signed.apk
+          cp app/build/outputs/apk/debug/app-debug.apk output-apk/IOSCoreAudio-v1.3.5-PureIOS27-Debug.apk
           ls -lh output-apk/
 
       - name: Upload Signed APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: IOSCoreAudio-APK-v1.3.4
+          name: IOSCoreAudio-APK-v1.3.5
           path: output-apk/*.apk
 
       - name: Create or Update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create v1.3.4 output-apk/*.apk \
-            --title "iOS 27 原厂外放音效纯粹定版 v1.3.4（强行停止重开零爆音且不断音）" \
-            --notes "1. 0.36秒快速电平探针精准识别强行停止重开后系统漏发音量状态，自动注入 getStreamVolumeDb 精确音量补偿，零爆音、不断音、无需暂停重播即可立即输出满血 iOS 27 原厂音效； 2. 用户按音量键或切歌时自动无缝交回硬件音量控制； 3. 保留苹果原厂 -9.5dB 无损数字余量，插耳机默认自动直通原声。" \
-            || gh release upload v1.3.4 output-apk/*.apk --clobber
+          gh release create v1.3.5 output-apk/*.apk \
+            --title "iOS 27 原厂外放音效纯粹定版 v1.3.5（内置ADB授权引导与一键复制 · 固定签名升级不丢权限）" \
+            --notes "1. 设置与状态栏内置「ADB 全应用增强授权指南」，支持一键复制发给任意 AI 助手的自动授权指令与纯 ADB 命令，未授权时首页自动提示、已激活时自动隐藏； 2. 仓库持久化固定签名密钥，今后版本直接覆盖升级即可，不再丢失已授予的 ADB DUMP 权限； 3. 音频引擎与 v1.3.4 完全一致（-9.5dB 原厂余量 + 插耳机默认自动关闭 + 0.36s 探针零爆音不断音）。" \
+            || gh release upload v1.3.5 output-apk/*.apk --clobber
