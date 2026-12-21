@@ -309,7 +309,10 @@ class DolbyDspEngine(context: Context) {
     @Synchronized
     fun forceRebindAll() {
         lastAppliedYogaNonVolumeState = null
-        releaseAllSessions()
+        val nonPlayingIds = sessionEffectsMap.keys.filter { it !in startedSessionIds }
+        for (sid in nonPlayingIds) {
+            releaseSession(sid)
+        }
         refreshOutputDeviceStateOnly()
         syncCurrentMediaVolume()
         triggerPlaybackSessionScan(withFollowUp = false)
@@ -341,6 +344,11 @@ class DolbyDspEngine(context: Context) {
         lastAppliedYogaNonVolumeState = if (state.masterEnabled) dspRelevantState else null
 
         if (!state.masterEnabled) {
+            val activeKnownIds = DolbyRepository.activeSessions.value.keys.filter { it > 0 }
+            val closedWhenOff = sessionEffectsMap.keys.filter { it != GLOBAL_SESSION_ID && it !in activeKnownIds }
+            for (sid in closedWhenOff) {
+                releaseSession(sid)
+            }
             for (sid in sessionEffectsMap.keys) {
                 applyStateToSession(sid, state)
             }
@@ -517,7 +525,7 @@ class DolbyDspEngine(context: Context) {
         holder.dp?.let { dp ->
             try {
                 if (!state.masterEnabled) {
-                    dp.enabled = false
+                    applyUnityBypassToDp(dp, sessionId)
                 } else {
                     // Exact <pregain value="0"/> — ZERO artificial negative headroom attenuation!
                     dp.setInputGainAllChannelsTo(0f)
@@ -663,7 +671,7 @@ class DolbyDspEngine(context: Context) {
         holder.dp?.let { dp ->
             try {
                 if (!state.masterEnabled) {
-                    dp.enabled = false
+                    applyUnityBypassToDp(dp, sessionId)
                 } else {
                     dp.setInputGainAllChannelsTo(0f)
 
@@ -750,6 +758,53 @@ class DolbyDspEngine(context: Context) {
             } catch (e: Throwable) {
                 Log.w(TAG, "Failed updating iOS AUXTC Virtualizer on session $sessionId: ${e.message}")
             }
+        }
+    }
+
+    /**
+     * Android 17 EffectChain `EFFECT_FLAG_VOLUME_CTRL` Glitch-Free Bypass:
+     * On per-app DEEP_BUFFER sessions (sessionId > 0), calling `dp.enabled = false` forces AudioFlinger
+     * to hand off `-35 dB` track volume control back to AudioMixer, causing a 1-buffer (40ms) 0 dBFS full-volume blast!
+     * Keeping `dp.enabled = true` with 0.0 dB unity passthrough stages holds volume control seamlessly with zero spike.
+     */
+    private fun applyUnityBypassToDp(dp: DynamicsProcessing, sessionId: Int) {
+        if (sessionId == GLOBAL_SESSION_ID) {
+            dp.enabled = false
+            return
+        }
+        dp.setInputGainAllChannelsTo(0f)
+        val flatEq = DynamicsProcessing.Eq(true, false, YogaDolbyTuningData.BAND_COUNT)
+        for (i in 0 until YogaDolbyTuningData.BAND_COUNT) {
+            flatEq.setBand(i, DynamicsProcessing.EqBand(false, YogaDolbyTuningData.BAND_CUTOFFS_HZ[i], 0f))
+        }
+        dp.setPreEqAllChannelsTo(flatEq)
+
+        val flatMbc = DynamicsProcessing.Mbc(true, false, YogaDolbyTuningData.BAND_COUNT)
+        for (i in 0 until YogaDolbyTuningData.BAND_COUNT) {
+            flatMbc.setBand(
+                i,
+                DynamicsProcessing.MbcBand(
+                    false,
+                    YogaDolbyTuningData.BAND_CUTOFFS_HZ[i],
+                    10f,
+                    80f,
+                    1.0f,
+                    -6.0f,
+                    0f,
+                    -90f,
+                    1.0f,
+                    0f,
+                    0f
+                )
+            )
+        }
+        dp.setMbcAllChannelsTo(flatMbc)
+
+        val flatLimiter = DynamicsProcessing.Limiter(true, false, 0, 1.0f, 50.0f, 1.0f, 0.0f, 0.0f)
+        dp.setLimiterAllChannelsTo(flatLimiter)
+
+        if (!dp.enabled) {
+            dp.enabled = true
         }
     }
 

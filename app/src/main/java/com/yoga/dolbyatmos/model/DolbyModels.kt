@@ -757,10 +757,23 @@ object IosCoreAudioTuningData {
             r37 + (r75 - r37) * volT
         }
 
+        // Vocal-referenced post-compressor makeup gain: folds level-matching directly into MBC's post-gain
+        // BEFORE the final -0.2 dBFS brickwall limiter (AUControlFreak), keeping 1k-3kHz vocals at 0dB unity jump
+        // while preserving full -0.2 dBFS kick-drum transient ceiling with zero premature broadband limiter pumping.
         val makeupDb = if (isComfortHp) {
-            2.8f
+            0.8f
         } else {
-            3.2f + 0.4f * volT
+            when {
+                volumeRatio <= 0.397f -> 1.0f
+                volumeRatio <= 0.794f -> {
+                    val t = ((volumeRatio - 0.397f) / (0.794f - 0.397f)).coerceIn(0f, 1f)
+                    1.0f + 0.8f * t
+                }
+                else -> {
+                    val t = ((volumeRatio - 0.794f) / (1.0f - 0.794f)).coerceIn(0f, 1f)
+                    1.8f + 0.3f * t
+                }
+            }
         }
 
         return MbcZoneSpec(
@@ -772,45 +785,26 @@ object IosCoreAudioTuningData {
         )
     }
 
-    /** ITU-R BS.1770 K-weighted post-limiter level match so toggling iOS Mode or switching with YOGA has zero volume jump */
+    /**
+     * Final AUControlFreak true-peak ceiling postGain = 0.0 dB:
+     * Level matching is already folded into MBC's post-compressor makeup gain so the -0.2 dBFS limiter
+     * acts strictly as the final output ceiling without prematurely ducking vocals or losing 2.2 dB of bass headroom.
+     */
     fun getPostLevelMatchDb(
         activeEndpoint: ActiveEndpoint,
         hpStyle: IosHeadphoneStyle,
         volumeRatio: Float
     ): Float {
-        if (activeEndpoint == ActiveEndpoint.HEADPHONE) {
-            return when (hpStyle) {
-                IosHeadphoneStyle.APPLE_FLAT -> 0.0f
-                IosHeadphoneStyle.IDROID_COMFORT -> -4.2f
-                IosHeadphoneStyle.IDROID_RAW -> {
-                    val t = ((volumeRatio - 0.3733f) / (0.7483f - 0.3733f)).coerceIn(0f, 1f)
-                    -5.2f + 1.0f * t
-                }
-            }
-        }
-        return when {
-            volumeRatio <= 0.3733f -> -5.3f
-            volumeRatio <= 0.7483f -> {
-                val t = ((volumeRatio - 0.3733f) / (0.7483f - 0.3733f)).coerceIn(0f, 1f)
-                -5.3f + 1.1f * t
-            }
-            else -> {
-                val t = ((volumeRatio - 0.7483f) / (1.0f - 0.7483f)).coerceIn(0f, 1f)
-                -4.2f + 0.6f * t
-            }
-        }
+        return 0.0f
     }
 
-    /** AUXTC crosstalk cancellation stereo widening strength (0..1000) calibrated to measured XTC cross-feed */
+    /**
+     * Disabled (0) on Android per-app DEEP_BUFFER sessions because Android's NXP LVCS Virtualizer
+     * (`libbundlewrapper.so`) applies a -4.0dB broadband headroom cut plus mono (L+R) center bass cancellation
+     * that strips kick-drum impact, whereas our 32-bit Float measured 20-band curve already captures iOS AUXTC's tonal balance.
+     */
     fun getVirtualizerStrength(activeEndpoint: ActiveEndpoint, hpStyle: IosHeadphoneStyle): Short {
-        return when (activeEndpoint) {
-            ActiveEndpoint.SPEAKER -> 680
-            ActiveEndpoint.HEADPHONE -> when (hpStyle) {
-                IosHeadphoneStyle.IDROID_RAW -> 260
-                IosHeadphoneStyle.IDROID_COMFORT -> 240
-                IosHeadphoneStyle.APPLE_FLAT -> 0
-            }
-        }
+        return 0
     }
 }
 

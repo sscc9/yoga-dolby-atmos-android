@@ -548,8 +548,8 @@ private fun IosCoreAudioCard(
                 desc = "还原 141Hz 低音谐波推进与 5ms/55ms 母带级动态压缩，人声中频 (1k–3.75kHz) 保持通透平直"
             )
             IosStageRow(
-                title = "AUXTC 声场扩展 + 后级自动音量拉平",
-                desc = "还原 512 点串扰消除立体声声场，并在限幅后自动对齐响度，与 YOGA 模式一键互切音量不突跳"
+                title = "人声基准响度对齐 + 纯净中置低频直通",
+                desc = "跳过安卓 NXP 软件虚拟器防 -4dB 衰减与单声道低音抵消，以 1k–3kHz 人声 0dB 对齐响度，完整释放 141Hz 原生低音功率"
             )
         }
     }
