@@ -723,7 +723,7 @@ private fun IosCoreAudioCard(state: DolbyUiState) {
         )
         IosStageRow(
             title = "AUMeisterStueck 动态 + 0.36s 电平探针防爆",
-            desc = "还原 5ms/55ms 母带级动态压缩，挂载或强退重开时自动检测真实输出电平并注入精确音量兜底，零爆音且不断音"
+            desc = "还原 5ms/55ms 母带级动态压缩，强退重开时自动检测真实输出电平并注入精确音量兜底，零爆音且不断音"
         )
     }
 }

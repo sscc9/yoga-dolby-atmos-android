@@ -65,6 +65,7 @@ class DolbyDspEngine(context: Context) {
         private const val SKIP_VERIFY_PORTVOL_DB = -10f
         private const val MAX_SILENT_PROBES = 8
         private const val MAX_ATTACH_RETRIES = 6
+        private const val PROBE_ELIGIBLE_WINDOW_MS = 15_000L
 
         private val PIID_REGEX = Regex("""\bpiid:(\d+)""")
         private val UID_REGEX = Regex("""\bu/pid:(\d+)/\d+""")
@@ -115,6 +116,15 @@ class DolbyDspEngine(context: Context) {
     @Volatile private var startedSessionIds: Set<Int> = emptySet()
     @Volatile private var startedPiidBySession: Map<Int, Int> = emptyMap()
 
+    // v1.3.6: Only sessions that were ALREADY playing/paused when this engine started can carry an orphaned
+    // EffectModule from a Force-Stopped previous process, so only they need the BLAST probe. Sessions created later
+    // (e.g. every new short video in Douyin) are fresh chains that always receive hardware PortVol; probing them is
+    // unsafe because the thread-wide signal power also contains OTHER tracks (previous/preloaded video) and caused
+    // false BLAST verdicts -> double attenuation (~-40 dB, "silent video until volume key").
+    @Volatile private var startupScanDone: Boolean = false
+    @Volatile private var engineStartMs: Long = 0L
+    private val probeEligibleSessions: MutableSet<Int> = Collections.newSetFromMap(ConcurrentHashMap())
+
     private val uidPackageCache = ConcurrentHashMap<Int, String>()
     private val scanExecutor = Executors.newSingleThreadScheduledExecutor()
     private var followUpScanFuture: ScheduledFuture<*>? = null
@@ -161,6 +171,7 @@ class DolbyDspEngine(context: Context) {
     }
 
     fun start() {
+        engineStartMs = System.currentTimeMillis()
         refreshOutputDeviceStateOnly()
         syncCurrentMediaVolume()
         publishRuntimeStatus()
@@ -336,6 +347,13 @@ class DolbyDspEngine(context: Context) {
         }
 
         syncedActiveSessions.retainAll(selectedMap.keys)
+
+        if (!startupScanDone) {
+            startedTracks.forEach { probeEligibleSessions.add(it.sessionId) }
+            pausedTracks.forEach { probeEligibleSessions.add(it.sessionId) }
+            startupScanDone = true
+            Log.i(TAG, "Startup probe-eligible sessions: $probeEligibleSessions")
+        }
 
         val prevIdroid = idroidPlayingActive
         val prevStarted = startedSessionIds
@@ -649,7 +667,10 @@ class DolbyDspEngine(context: Context) {
     private fun probeStep(holder: SessionEffects, tk: Any) {
         if (holder.token !== tk || !sessionEffectsMap.containsKey(holder.sessionId)) return
         val portVolDb = currentPortVolDb()
-        if (!hasDumpPermission() || portVolDb > SKIP_VERIFY_PORTVOL_DB) {
+        if (!hasDumpPermission() || portVolDb > SKIP_VERIFY_PORTVOL_DB ||
+            holder.sessionId !in probeEligibleSessions ||
+            System.currentTimeMillis() - engineStartMs > PROBE_ELIGIBLE_WINDOW_MS
+        ) {
             completeEngage(holder, tk, useSoftwareFallback = false)
             return
         }
@@ -682,7 +703,10 @@ class DolbyDspEngine(context: Context) {
         if (holder.token !== tk || !sessionEffectsMap.containsKey(holder.sessionId)) return
         Log.e(TAG, "Engage verdict session=${holder.sessionId} verdict=$verdict retry=${holder.silentRetries}")
         when (verdict) {
-            Verdict.OK -> completeEngage(holder, tk, useSoftwareFallback = false)
+            Verdict.OK -> {
+                probeEligibleSessions.remove(holder.sessionId)
+                completeEngage(holder, tk, useSoftwareFallback = false)
+            }
             Verdict.BLAST -> completeEngage(holder, tk, useSoftwareFallback = true)
             Verdict.SILENT_UNKNOWN -> {
                 holder.silentRetries++
@@ -691,6 +715,7 @@ class DolbyDspEngine(context: Context) {
                     mainHandler.postDelayed({ probeStep(holder, tk) }, SILENT_RETRY_MS)
                 } else {
                     // Default safely to hardware OK if session paused or extended silence
+                    probeEligibleSessions.remove(holder.sessionId)
                     completeEngage(holder, tk, useSoftwareFallback = false)
                 }
             }
@@ -962,6 +987,7 @@ class DolbyDspEngine(context: Context) {
     }
 
     private fun releaseSession(sessionId: Int) {
+        probeEligibleSessions.remove(sessionId)
         val removed = sessionEffectsMap.remove(sessionId) ?: return
         removed.token = Any()
         try {
