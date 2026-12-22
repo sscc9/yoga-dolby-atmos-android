@@ -53,21 +53,21 @@ jobs:
       - name: Prepare Dist Artifacts
         run: |
           mkdir -p output-apk
-          cp app/build/outputs/apk/release/app-release.apk output-apk/IOSCoreAudio-v1.3.6-PureIOS27-Release-Signed.apk
-          cp app/build/outputs/apk/debug/app-debug.apk output-apk/IOSCoreAudio-v1.3.6-PureIOS27-Debug.apk
+          cp app/build/outputs/apk/release/app-release.apk output-apk/IOSCoreAudio-v1.3.7-PureIOS27-Release-Signed.apk
+          cp app/build/outputs/apk/debug/app-debug.apk output-apk/IOSCoreAudio-v1.3.7-PureIOS27-Debug.apk
           ls -lh output-apk/
 
       - name: Upload Signed APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: IOSCoreAudio-APK-v1.3.6
+          name: IOSCoreAudio-APK-v1.3.7
           path: output-apk/*.apk
 
       - name: Create or Update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create v1.3.6 output-apk/*.apk \
-            --title "iOS 27 原厂外放音效纯粹定版 v1.3.6（修复刷视频偶发无声）" \
-            --notes "1. 修复刷抖音等短视频时偶发某条视频没声音、按音量键才恢复的问题：防爆音电平检测只针对软件启动时已在播放的会话（强退重开场景），新视频不再被误判压低音量； 2. 新视频挂载不再有 0.36 秒检测静音，起播更快； 3. 音质参数与 v1.3.5 完全一致。" \
-            || gh release upload v1.3.6 output-apk/*.apk --clobber
+          gh release create v1.3.7 output-apk/*.apk \
+            --title "iOS 27 原厂外放音效纯粹定版 v1.3.7（去掉新视频开头静音台阶，消除B站开播卡断）" \
+            --notes "1. 最小修复：普通新会话（如点开 B 站、抖音新视频）直接按正常 -9.5dB 一步挂载生效，跳过不必要的 -65dB 70ms 静音和 -22dB 65ms 台阶，消除视频开头突兀的嚓/卡断感； 2. 软件启动时已有会话仍保留强退重开防爆音保护； 3. 音质参数与 v1.3.6 100% 一致。" \
+            || gh release upload v1.3.7 output-apk/*.apk --clobber

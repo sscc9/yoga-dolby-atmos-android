@@ -456,9 +456,12 @@ class DolbyDspEngine(context: Context) {
         val newlyAttached = ArrayList<SessionEffects>()
         for (sid in knownIds) {
             if (sessionEffectsMap.containsKey(sid)) continue
-            val holder = createSessionEffect(sid)
+            val needsProbe = needsStartupProbe(sid)
+            val holder = createSessionEffect(sid, muteForProbe = needsProbe)
             if (holder != null) {
-                newlyAttached.add(holder)
+                if (needsProbe) {
+                    newlyAttached.add(holder)
+                }
                 attachRetryCount.remove(sid)
             } else {
                 val n = (attachRetryCount[sid] ?: 0) + 1
@@ -479,7 +482,7 @@ class DolbyDspEngine(context: Context) {
 
         if (state.globalMixFallback && activeAppDpCount == 0 && !idroidPlayingActive) {
             if (!sessionEffectsMap.containsKey(GLOBAL_SESSION_ID)) {
-                createSessionEffect(GLOBAL_SESSION_ID)
+                createSessionEffect(GLOBAL_SESSION_ID, muteForProbe = false)
             }
         } else {
             releaseSession(GLOBAL_SESSION_ID)
@@ -595,9 +598,16 @@ class DolbyDspEngine(context: Context) {
         )
     }
 
-    private fun createSessionEffect(sessionId: Int): SessionEffects? {
+    private fun needsStartupProbe(sessionId: Int): Boolean {
+        return sessionId != GLOBAL_SESSION_ID &&
+            hasDumpPermission() &&
+            sessionId in probeEligibleSessions &&
+            System.currentTimeMillis() - engineStartMs <= PROBE_ELIGIBLE_WINDOW_MS &&
+            currentPortVolDb() <= SKIP_VERIFY_PORTVOL_DB
+    }
+
+    private fun createSessionEffect(sessionId: Int, muteForProbe: Boolean): SessionEffects? {
         if (sessionEffectsMap.containsKey(sessionId)) return null
-        val isApp = sessionId != GLOBAL_SESSION_ID
         val refEnd = System.currentTimeMillis()
         try {
             val builder = DynamicsProcessing.Config.Builder(
@@ -611,12 +621,14 @@ class DolbyDspEngine(context: Context) {
                 0,
                 true
             )
-            if (isApp) {
+            if (muteForProbe) {
                 builder.setInputGainAllChannelsTo(SAFE_MUTE_GAIN_DB)
+            } else if (DolbyRepository.state.value.effectiveDspActive) {
+                builder.setInputGainAllChannelsTo(IosCoreAudioTuningData.IOS_PREGAIN_HEADROOM_DB)
             }
             val dp = DynamicsProcessing(EFFECT_PRIORITY, sessionId, builder.build())
             val holder = SessionEffects(sessionId = sessionId, dp = dp)
-            if (isApp) {
+            if (muteForProbe) {
                 holder.phase = Phase.ENGAGING
                 holder.gainOverrideDb = SAFE_MUTE_GAIN_DB
                 holder.refEndWallMs = refEnd
