@@ -12,7 +12,7 @@ android {
         applicationId = "com.yoga.dolbyatmos"
         minSdk = 28
         targetSdk = 35
-        versionCode = 17
+        versionCode = 18
         versionName = "1.3.5-Final"
 
         vectorDrawables {

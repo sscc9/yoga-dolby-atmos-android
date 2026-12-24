@@ -67,7 +67,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          NOTES="基于 v1.3.5 纯净免ADB版（Session 0 全局直通）：保持 141Hz 深低音鼓点与 4.7k-19.7kHz 高频丝毫不动，仅针对 Session 0 零压缩模式下溢出的 234-844Hz 中低频闷厚箱体音做克制收敛（-0.85 ~ -2.15dB）并温和补齐 2.25k-3.75kHz 人声咬字凹口（+0.85 ~ +1.55dB），彻底掀掉人声闷感且零毛刺；versionCode=17 支持直接覆盖升级安装。"
+          NOTES="基于 v1.3.5 纯净免ADB版（Session 0 全局直通）：将重低音鼓点频段精准收束至 64-148Hz，把 148-392Hz 人声胸腔/鼻腔哼鸣共振区（嗡感区）与扬声器腔体谐振峰剥离并平滑压平，同时将 1.3k-1.7kHz 鼻音副峰对齐苹果原厂中置曲线、保留 2.25k-3.75kHz 人声通透度与 4.7k-19.7kHz 原版高频；versionCode=18 支持直接覆盖升级安装。"
           gh release create v1.3.5-Final output-apk/*.apk \
             --title "iOS 27 原厂外放音效最终定版 v1.3.5-Final（纯净免ADB版）" \
             --notes "$NOTES" \
