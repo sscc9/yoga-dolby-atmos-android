@@ -67,7 +67,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          NOTES="基于 v1.3.5 纯净免ADB版（Session 0 全局直通）：保持 141Hz 深低音鼓点与 4.7k-19.7kHz 高频丝毫不动，仅针对 Session 0 零压缩模式下溢出的 234-844Hz 中低频闷厚箱体音做克制收敛（-0.85 ~ -2.15dB）并温和补齐 2.25k-3.75kHz 人声咬字凹口（+0.85 ~ +1.55dB），彻底掀掉人声闷感且零毛刺；versionCode=17 支持直接覆盖升级安装。"
           gh release create v1.3.5-Final output-apk/*.apk \
             --title "iOS 27 原厂外放音效最终定版 v1.3.5-Final（纯净免ADB版）" \
-            --notes "基于 v1.3.5 原版制作：仅移除普通安装用不到的 ADB DUMP 权限、dumpsys 扫描/探针死代码与相关引导界面；全部 20 频段实测曲线、-9.5dB 无损余量、5 锚点等响度插值、20 段 MBC 与 Session 0 / 标准广播挂载逻辑与 v1.3.5 普通安装完全一致，零额外变数，直接安装即用。" \
-            || gh release upload v1.3.5-Final output-apk/*.apk --clobber
+            --notes "$NOTES" \
+            || (gh release upload v1.3.5-Final output-apk/*.apk --clobber && gh release edit v1.3.5-Final --notes "$NOTES")

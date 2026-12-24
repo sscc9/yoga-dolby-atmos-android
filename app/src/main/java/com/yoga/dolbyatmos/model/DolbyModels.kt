@@ -56,51 +56,51 @@ object IosCoreAudioTuningData {
         val makeupDb: Float
     )
 
-    /** Exact 32-bit Float measured relative 20-band curve @ <=39.7% volume (AUVariableEQV2 Node 0: +16.01dB LowShelf), Quiet (-24 dBFS) */
+    /** Exact 32-bit Float measured relative 20-band curve @ <=39.7% volume (Session 0 vocal-unmasked calibration) */
     private val MEASURED_SPK_LOWVOL_QUIET_20 = floatArrayOf(
-        -2.78f, 13.61f,  9.14f,  4.49f,  0.47f,
-        -0.59f, -0.67f,  0.00f,  1.00f,  1.52f,
-        -0.01f,  0.07f,  1.03f,  3.89f,  6.26f,
+        -2.78f, 13.61f,  7.67f,  2.23f, -0.74f,
+        -1.59f, -1.56f,  0.00f,  1.15f,  1.72f,
+         1.54f,  1.52f,  1.88f,  3.89f,  6.26f,
          7.47f,  8.68f,  8.38f, 10.55f, -1.17f
     )
 
-    /** Apple AUVariableEQV2 Node 0 (vol = 0.397, -16dB): exact 32-bit Float measured @ 37.33% volume (-14 dBFS) */
+    /** Apple AUVariableEQV2 Node 0 (vol = 0.397, -16dB): Session 0 low-mid mud trim & 2.25-3.75kHz vocal clarity fill */
     private val NODE0_SPK_39P7_20 = floatArrayOf(
-        -2.86f, 12.51f,  8.38f,  4.30f,  0.46f,
-        -0.60f, -0.67f,  0.00f,  1.00f,  1.51f,
-        -0.01f,  0.07f,  1.02f,  3.88f,  6.25f,
+        -2.86f, 12.51f,  6.98f,  2.15f, -0.69f,
+        -1.55f, -1.52f,  0.00f,  1.15f,  1.71f,
+         1.54f,  1.52f,  1.87f,  3.88f,  6.25f,
          7.46f,  8.68f,  8.37f, 10.54f, -1.17f
     )
 
-    /** Apple AUVariableEQV2 Node 1 (vol = 0.572, -11dB, LowShelf +13.0dB) anchored to 32-bit Float transfer curve */
+    /** Apple AUVariableEQV2 Node 1 (vol = 0.572, -11dB, LowShelf +13.0dB) with Session 0 vocal clarity balance */
     private val NODE1_SPK_57P2_20 = floatArrayOf(
-        -7.90f, 10.79f,  7.11f,  3.27f,  0.10f,
-        -0.78f, -0.82f,  0.00f,  1.22f,  1.58f,
-        -0.01f, -0.26f,  0.56f,  3.89f,  6.31f,
+        -7.90f, 10.79f,  5.92f,  1.44f, -0.88f,
+        -1.59f, -1.54f,  0.00f,  1.37f,  1.78f,
+         1.54f,  1.19f,  1.41f,  3.89f,  6.31f,
          7.61f,  8.91f,  8.62f, 10.81f, -0.89f
     )
 
-    /** Apple AUVariableEQV2 Node 2 (vol = 0.794, -6dB, LowShelf +7.0dB) passing 100% through measured 74.83% capture (+8.07dB @ 141Hz) */
+    /** Apple AUVariableEQV2 Node 2 (vol = 0.794, -6dB, LowShelf +7.0dB) with Session 0 vocal clarity balance */
     private val NODE2_SPK_79P4_20 = floatArrayOf(
-       -16.20f,  7.36f,  4.58f,  1.22f, -0.63f,
-        -1.14f, -1.13f,  0.00f,  1.67f,  1.71f,
-        -0.02f, -0.90f, -0.35f,  3.90f,  6.42f,
+       -16.20f,  7.36f,  3.81f,  0.04f, -1.26f,
+        -1.66f, -1.60f,  0.00f,  1.80f,  1.89f,
+         1.38f,  0.40f,  0.42f,  3.90f,  6.42f,
          7.90f,  9.38f,  9.12f, 11.36f, -0.32f
     )
 
     /** Apple AUVariableEQV2 Node 3 (vol = 0.956, -3dB, LowShelf 0.0dB — equal-loudness boost smoothly fades to 0dB) */
     private val NODE3_SPK_95P6_20 = floatArrayOf(
-       -16.50f,  5.05f,  2.87f, -0.17f, -1.12f,
-        -1.39f, -1.34f,  0.00f,  1.95f,  1.78f,
-        -0.03f, -1.34f, -0.96f,  3.90f,  6.42f,
+       -16.50f,  5.05f,  2.38f, -0.92f, -1.52f,
+        -1.72f, -1.64f,  0.00f,  2.06f,  1.92f,
+         1.05f, -0.33f, -0.36f,  3.90f,  6.42f,
          7.90f,  9.38f,  9.12f, 11.36f, -0.32f
     )
 
     /** Apple AUVariableEQV2 Node 4 (vol = 1.000, +1dB, HPF 130->150Hz, 225Hz -3dB, 3000Hz -2dB cone protection) */
     private val NODE4_SPK_100P_20 = floatArrayOf(
-       -16.50f,  3.99f,  2.08f, -0.81f, -1.34f,
-        -1.50f, -1.44f,  0.00f,  2.05f,  1.82f,
-        -0.03f, -1.54f, -1.25f,  3.75f,  6.20f,
+       -16.50f,  3.99f,  1.73f, -1.35f, -1.63f,
+        -1.74f, -1.65f,  0.00f,  2.14f,  1.94f,
+         0.90f, -0.67f, -0.74f,  3.75f,  6.20f,
          7.65f,  9.10f,  8.85f, 10.95f, -0.40f
     )
 
