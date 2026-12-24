@@ -218,27 +218,51 @@ private fun HeaderSection(
                 softWrap = false
             )
             Spacer(modifier = Modifier.height(5.dp))
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(DolbyCyan.copy(alpha = 0.16f))
-                    .padding(horizontal = 7.dp, vertical = 2.dp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    text = "iOS 27 · iPhone 14 原厂实测",
-                    color = DolbyCyan,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    softWrap = false
-                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(DolbyCyan.copy(alpha = 0.16f))
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = "iOS 27 · iPhone 14 原厂",
+                        color = DolbyCyan,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(
+                            if (state.rootNativeActive) Color(0xFF4ADE80).copy(alpha = 0.18f)
+                            else Color(0xFF60A5FA).copy(alpha = 0.16f)
+                        )
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = if (state.rootNativeActive) "ROOT 原生 C++ 驱动" else "免 ROOT 全局引擎",
+                        color = if (state.rootNativeActive) Color(0xFF4ADE80) else Color(0xFF93C5FD),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
             }
             Spacer(modifier = Modifier.height(6.dp))
             Text(
                 text = when {
                     !state.masterEnabled -> "音效引擎已关闭 · 原生直通"
                     !state.effectiveDspActive -> "已接入耳机 · 自动直通原声"
-                    else -> "32-bit 纯数字测绘 · -9.5dB 无损余量"
+                    state.rootNativeActive -> "48kHz / 32-bit 浮点直通 · 1536阶 2×2 真立体声"
+                    else -> "32-bit 纯数字测绘 · 6锚点克制松弛原厂曲线"
                 },
                 color = if (state.effectiveDspActive) DolbyCyan else DolbyTextSecondary,
                 fontSize = 12.sp,
@@ -378,8 +402,44 @@ private fun EndpointStatusCard(
             )
         }
 
-        // Visible prompt ONLY when ADB DUMP is not yet granted (auto-hides once granted so daily UI stays clean)
-        if (!state.enhancedDumpEnabled) {
+        // If a Root Manager (KernelSU/Magisk/APatch) is installed on device but Root Native HAL driver isn't mounted yet,
+        // offer a one-tap prompt to trigger Root authorization & RAM hot-mount!
+        if (!state.rootNativeActive && state.detectedRootManagerName.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xFF0E221B))
+                    .border(1.dp, Color(0xFF4ADE80).copy(alpha = 0.40f), RoundedCornerShape(10.dp))
+                    .clickable { onRebindDsp() }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "检测到 ${state.detectedRootManagerName}（授权超级用户后点此启用 Root 原生驱动）",
+                    color = Color(0xFF86EFAC),
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "立即挂载 ▸",
+                    color = Color(0xFF4ADE80),
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+
+        // Visible prompt ONLY in Rootless mode when ADB DUMP is not yet granted
+        if (!state.rootNativeActive && !state.enhancedDumpEnabled) {
             Spacer(modifier = Modifier.height(10.dp))
             Row(
                 modifier = Modifier
@@ -444,65 +504,95 @@ private fun EndpointStatusCard(
                     )
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                if (state.rootNativeActive) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF0B1C19))
+                            .border(1.dp, Color(0xFF4ADE80).copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Text(
-                            text = "全局混音兜底（Session 0 自动防重）",
-                            color = DolbyTextPrimary,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium
+                            text = "Root 原生 C++ 内存热挂载（零改系统分区 · 免 Root 引擎已自动避让防重）",
+                            color = Color(0xFF86EFAC),
+                            fontSize = 11.sp,
+                            modifier = Modifier.weight(1f)
                         )
+                        Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "无独立播放器会话时自动挂载全局输出，有播放器会话时自动避让防双重叠加",
-                            color = DolbyTextSecondary,
-                            fontSize = 11.sp
+                            text = "已激活",
+                            color = Color(0xFF4ADE80),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Switch(
-                        checked = state.globalMixFallback,
-                        onCheckedChange = onToggleGlobalMix,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color(0xFF04131D),
-                            checkedTrackColor = DolbyCyan
+                } else {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "全局混音兜底（Session 0 自动防重）",
+                                color = DolbyTextPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = "无独立播放器会话时自动挂载全局输出，有播放器会话时自动避让防双重叠加",
+                                color = DolbyTextSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = state.globalMixFallback,
+                            onCheckedChange = onToggleGlobalMix,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color(0xFF04131D),
+                                checkedTrackColor = DolbyCyan
+                            )
                         )
-                    )
-                }
+                    }
 
-                Spacer(modifier = Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Color(0xFF0A1020))
-                        .border(1.dp, DolbyBorder, RoundedCornerShape(10.dp))
-                        .clickable { onOpenAdbGuide() }
-                        .padding(horizontal = 12.dp, vertical = 9.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "全应用深缓冲直通 (点此查看 ADB 授权命令)",
-                        color = DolbyTextSecondary,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = if (state.enhancedDumpEnabled) "ADB增强已激活 ▸" else "未授权(查看) ▸",
-                        color = if (state.enhancedDumpEnabled) Color(0xFF4ADE80) else Color(0xFFFBBF24),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false
-                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF0A1020))
+                            .border(1.dp, DolbyBorder, RoundedCornerShape(10.dp))
+                            .clickable { onOpenAdbGuide() }
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "全应用深缓冲直通 (点此查看 ADB 授权命令)",
+                            color = DolbyTextSecondary,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (state.enhancedDumpEnabled) "ADB增强已激活 ▸" else "未授权(查看) ▸",
+                            color = if (state.enhancedDumpEnabled) Color(0xFF4ADE80) else Color(0xFFFBBF24),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
@@ -710,20 +800,24 @@ private fun IosCoreAudioCard(state: DolbyUiState) {
         }
 
         IosStageRow(
-            title = "48kHz / 32-bit Float 纯数字直采校准",
-            desc = "直接从运行中 iOS 27 (iPhone 14 AID8008) 底层 audio.sock 采集 20 段外放响应与动态比，插耳机默认自动直通原声"
+            title = if (state.rootNativeActive) {
+                "Root 原生 C++20 / NEON 双通道 1536 阶真立体声卷积"
+            } else {
+                "免 Root 自适应 20 频段实测反卷积曲线（同步 Root 版校准）"
+            },
+            desc = if (state.rootNativeActive) {
+                "在 AudioFlinger 底层直接运行 48kHz / 32-bit 浮点 2×2 AUXTC 立体声脉冲核与克制版 AUVirtualBass 偶零奇次低音，零 FFT 相位涂抹"
+            } else {
+                "完整移植 Root 版 6 锚点反卷积与高频去毛刺曲线，无需 Root 即可获得接近原厂的温润低频与通透人声"
+            }
         )
         IosStageRow(
-            title = "-9.5 dB 原厂前置无损动态余量",
-            desc = "1:1 对齐苹果 audiomxd 内部数字余量，彻底消除 0 dBFS 限幅器削顶压制，完整释放 141Hz +12.8dB 澎湃鼓点与通透人声"
+            title = "AUVariableEQV2 6 锚点全音量克制等响度（10%–100%）",
+            desc = "小音量按苹果 el=0 原厂仅温柔垫起 +2.0dB 低频暖底、高频零额外提亮；大音量自动收敛防破音"
         )
         IosStageRow(
-            title = "AUVariableEQV2 连续渐进等响度",
-            desc = "随手机每一格音量按苹果原厂 5 锚点连续函数平滑渐变，中小音量低频丰满，大音量自动收敛防破音"
-        )
-        IosStageRow(
-            title = "AUMeisterStueck 动态 + 0.36s 电平探针防爆",
-            desc = "还原 5ms/55ms 母带级动态压缩，强退重开时自动检测真实输出电平并注入精确音量兜底，零爆音且不断音"
+            title = "AUMeisterStueck 光学级慢速松弛动态 + AULDNM 净润高频",
+            desc = "还原苹果原厂不硬推、不挤压动态的松弛呼吸感，消除齿音毛边与鼓点间隙背景碎音，久听自然舒适"
         )
     }
 }

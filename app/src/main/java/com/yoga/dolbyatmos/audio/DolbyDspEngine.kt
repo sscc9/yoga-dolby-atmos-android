@@ -127,9 +127,12 @@ class DolbyDspEngine(context: Context) {
 
     private val uidPackageCache = ConcurrentHashMap<Int, String>()
     private val scanExecutor = Executors.newSingleThreadScheduledExecutor()
+    private val rootExecutor = Executors.newSingleThreadExecutor()
     private var followUpScanFuture: ScheduledFuture<*>? = null
 
     private var lastAppliedDspState: DolbyUiState? = null
+    @Volatile private var lastSyncedRootMaster: Boolean? = null
+    @Volatile private var lastSyncedRootHpBypass: Boolean? = null
 
     private val playbackCallback = object : AudioManager.AudioPlaybackCallback() {
         override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
@@ -172,6 +175,8 @@ class DolbyDspEngine(context: Context) {
 
     fun start() {
         engineStartMs = System.currentTimeMillis()
+        val quickStatus = RootNativeEngineManager.probeStatusQuick(appContext)
+        DolbyRepository.updateRootEngineStatus(quickStatus)
         refreshOutputDeviceStateOnly()
         syncCurrentMediaVolume()
         publishRuntimeStatus()
@@ -186,8 +191,11 @@ class DolbyDspEngine(context: Context) {
             )
         } catch (_: Throwable) {
         }
+        syncRootEngineAsync(forceRemount = false)
         applyState(DolbyRepository.state.value)
-        triggerPlaybackSessionScan(withFollowUp = true)
+        if (!quickStatus.isRootNativeActive) {
+            triggerPlaybackSessionScan(withFollowUp = true)
+        }
     }
 
     fun stop() {
@@ -207,9 +215,37 @@ class DolbyDspEngine(context: Context) {
         try {
             followUpScanFuture?.cancel(false)
             scanExecutor.shutdownNow()
+            rootExecutor.shutdownNow()
         } catch (_: Throwable) {
         }
         releaseAllSessions()
+    }
+
+    fun syncRootEngineAsync(forceRemount: Boolean = false) {
+        val snapshot = DolbyRepository.state.value
+        lastSyncedRootMaster = snapshot.masterEnabled
+        lastSyncedRootHpBypass = snapshot.bypassOnHeadphone
+        try {
+            rootExecutor.execute {
+                val status = RootNativeEngineManager.ensureMountedAndSync(
+                    context = appContext,
+                    masterEnabled = snapshot.masterEnabled,
+                    bypassOnHeadphone = snapshot.bypassOnHeadphone,
+                    forceRemount = forceRemount
+                )
+                mainHandler.post {
+                    val prevRoot = DolbyRepository.state.value.rootNativeActive
+                    DolbyRepository.updateRootEngineStatus(status)
+                    if (status.isRootNativeActive != prevRoot) {
+                        lastAppliedDspState = null
+                        applyState(DolbyRepository.state.value)
+                    } else {
+                        publishRuntimeStatus()
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     private fun hasDumpPermission(): Boolean {
@@ -233,6 +269,7 @@ class DolbyDspEngine(context: Context) {
     }
 
     private fun triggerPlaybackSessionScan(withFollowUp: Boolean) {
+        if (RootNativeEngineManager.isDriverRegisteredInAudioFlinger()) return
         if (!hasDumpPermission()) return
         try {
             scanExecutor.execute { scanActiveSessionsViaDump() }
@@ -415,6 +452,16 @@ class DolbyDspEngine(context: Context) {
     @Synchronized
     fun forceRebindAll() {
         lastAppliedDspState = null
+        syncRootEngineAsync(forceRemount = false)
+        if (RootNativeEngineManager.isDriverRegisteredInAudioFlinger()) {
+            refreshOutputDeviceStateOnly()
+            syncCurrentMediaVolume()
+            for (sid in sessionEffectsMap.keys.toList()) {
+                releaseSession(sid)
+            }
+            publishRuntimeStatus()
+            return
+        }
         val nonPlayingIds = sessionEffectsMap.keys.filter { it != GLOBAL_SESSION_ID && it !in startedSessionIds }
         for (sid in nonPlayingIds) {
             syncedActiveSessions.remove(sid)
@@ -428,11 +475,33 @@ class DolbyDspEngine(context: Context) {
 
     @Synchronized
     fun applyState(state: DolbyUiState) {
+        if (lastSyncedRootMaster != state.masterEnabled ||
+            lastSyncedRootHpBypass != state.bypassOnHeadphone
+        ) {
+            syncRootEngineAsync(forceRemount = false)
+        }
+
+        val rootHalActive = state.rootNativeActive || RootNativeEngineManager.isDriverRegisteredInAudioFlinger()
+        if (rootHalActive) {
+            lastAppliedDspState = null
+            if (sessionEffectsMap.isNotEmpty()) {
+                for (sid in sessionEffectsMap.keys.toList()) {
+                    releaseSession(sid)
+                }
+            }
+            publishRuntimeStatus()
+            return
+        }
+
         val dspRelevantState = state.copy(
             activeSessionCount = 0,
             attachedSessionSummary = "",
             globalMixAttached = false,
-            enhancedDumpEnabled = false
+            enhancedDumpEnabled = false,
+            rootNativeActive = false,
+            rootShellGranted = false,
+            detectedRootManagerPkg = "",
+            detectedRootManagerName = ""
         )
         val dumpMode = hasDumpPermission()
         val knownIds = DolbyRepository.activeSessions.value.keys.filter { sid ->
@@ -563,7 +632,25 @@ class DolbyDspEngine(context: Context) {
     }
 
     private fun publishRuntimeStatus() {
+        val rootHalActive = RootNativeEngineManager.isDriverRegisteredInAudioFlinger()
         val dumpGranted = hasDumpPermission()
+        if (rootHalActive) {
+            val curState = DolbyRepository.state.value
+            val rootSummary = if (curState.rootShellGranted) {
+                "Root 原生 C++ 直通 (48kHz / 32-bit Float)"
+            } else {
+                "Root 原生 C++ 底层已挂载"
+            }
+            DolbyRepository.updateRuntimeHardwareStatus(
+                detectedHeadphone = detectedHeadphone,
+                deviceName = connectedDeviceName,
+                globalMixAttached = false,
+                sessionCount = 1,
+                sessionSummary = rootSummary,
+                enhancedDumpEnabled = true
+            )
+            return
+        }
         val globalAttached = sessionEffectsMap.containsKey(GLOBAL_SESSION_ID)
         val activeMap = DolbyRepository.activeSessions.value
         val appHolders = sessionEffectsMap.values.filter { it.sessionId != GLOBAL_SESSION_ID }
@@ -624,7 +711,9 @@ class DolbyDspEngine(context: Context) {
             if (muteForProbe) {
                 builder.setInputGainAllChannelsTo(SAFE_MUTE_GAIN_DB)
             } else if (DolbyRepository.state.value.effectiveDspActive) {
-                builder.setInputGainAllChannelsTo(IosCoreAudioTuningData.IOS_PREGAIN_HEADROOM_DB)
+                val curState = DolbyRepository.state.value
+                val effVol = if (curState.detectedHeadphone) curState.mediaVolumeRatio.coerceAtMost(0.46f) else curState.mediaVolumeRatio
+                builder.setInputGainAllChannelsTo(IosCoreAudioTuningData.getDynamicPregainHeadroomDb(effVol))
             }
             val dp = DynamicsProcessing(EFFECT_PRIORITY, sessionId, builder.build())
             val holder = SessionEffects(sessionId = sessionId, dp = dp)
@@ -739,7 +828,8 @@ class DolbyDspEngine(context: Context) {
         holder.softwareVolumeFallback = useSoftwareFallback
         val stateNow = DolbyRepository.state.value
         val targetInputDb = if (stateNow.effectiveDspActive) {
-            IosCoreAudioTuningData.IOS_PREGAIN_HEADROOM_DB
+            val effVol = if (stateNow.detectedHeadphone) stateNow.mediaVolumeRatio.coerceAtMost(0.46f) else stateNow.mediaVolumeRatio
+            IosCoreAudioTuningData.getDynamicPregainHeadroomDb(effVol)
         } else {
             if (useSoftwareFallback) currentPortVolDb() else 0.0f
         }
@@ -875,12 +965,17 @@ class DolbyDspEngine(context: Context) {
                 return
             }
 
-            val inputGainDb = holder.gainOverrideDb ?: IosCoreAudioTuningData.IOS_PREGAIN_HEADROOM_DB
+            val effectiveVol = if (state.detectedHeadphone) {
+                state.mediaVolumeRatio.coerceAtMost(0.46f)
+            } else {
+                state.mediaVolumeRatio
+            }
+            val inputGainDb = holder.gainOverrideDb ?: IosCoreAudioTuningData.getDynamicPregainHeadroomDb(effectiveVol)
             if (inputGainDb <= PROBE_GAIN_DB) {
                 dp.setInputGainAllChannelsTo(inputGainDb)
             }
 
-            // Stage A: 20-Band PreEQ (32-bit Float measured iOS 27.2.1 / iPhone 14 AID8008 transfer curve)
+            // Stage A: 20-Band PreEQ (5-node deconvolved iOS 27.2.1 / iPhone 14 AID8008 transfer curve)
             val iosPreEqDb = IosCoreAudioTuningData.computeIos20BandDb(state)
             val preEq = DynamicsProcessing.Eq(true, true, IosCoreAudioTuningData.BAND_COUNT)
             for (i in 0 until IosCoreAudioTuningData.BAND_COUNT) {
@@ -889,12 +984,7 @@ class DolbyDspEngine(context: Context) {
             }
             dp.setPreEqAllChannelsTo(preEq)
 
-            // Stage B: 20-Band MBC (Headroom- & PreEQ-compensated AUMeisterStueck 5ms/55ms dynamic compressor)
-            val effectiveVol = if (state.detectedHeadphone) {
-                state.mediaVolumeRatio.coerceAtMost(0.46f)
-            } else {
-                state.mediaVolumeRatio
-            }
+            // Stage B: 20-Band MBC (Bass-immune AUMeisterStueck 5ms/55ms dynamic compressor)
             val mbc = DynamicsProcessing.Mbc(true, true, IosCoreAudioTuningData.BAND_COUNT)
             for (i in 0 until IosCoreAudioTuningData.BAND_COUNT) {
                 val cutoff = IosCoreAudioTuningData.BAND_CUTOFFS_HZ[i]

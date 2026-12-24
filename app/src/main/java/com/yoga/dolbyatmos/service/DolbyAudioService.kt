@@ -36,6 +36,7 @@ class DolbyAudioService : Service() {
         const val ACTION_SYNC_SESSION = "com.yoga.dolbyatmos.ACTION_SYNC_SESSION"
         const val ACTION_TOGGLE_MASTER = "com.yoga.dolbyatmos.ACTION_TOGGLE_MASTER"
         const val ACTION_REBIND_DSP = "com.yoga.dolbyatmos.ACTION_REBIND_DSP"
+        const val ACTION_RECHECK_ROOT = "com.yoga.dolbyatmos.ACTION_RECHECK_ROOT"
         const val EXTRA_SESSION_ID = "extra_session_id"
         const val EXTRA_SESSION_OPEN = "extra_session_open"
         const val EXTRA_PACKAGE_NAME = "extra_package_name"
@@ -54,6 +55,17 @@ class DolbyAudioService : Service() {
             val appCtx = context.applicationContext
             val intent = Intent(appCtx, DolbyAudioService::class.java).apply {
                 action = ACTION_REBIND_DSP
+            }
+            try {
+                ContextCompat.startForegroundService(appCtx, intent)
+            } catch (_: Throwable) {
+            }
+        }
+
+        fun recheckRoot(context: Context) {
+            val appCtx = context.applicationContext
+            val intent = Intent(appCtx, DolbyAudioService::class.java).apply {
+                action = ACTION_RECHECK_ROOT
             }
             try {
                 ContextCompat.startForegroundService(appCtx, intent)
@@ -118,7 +130,7 @@ class DolbyAudioService : Service() {
             var lastNotifKey = ""
             DolbyRepository.state.collectLatest { uiState ->
                 dspEngine.applyState(uiState)
-                val notifKey = "${uiState.masterEnabled}|${uiState.bypassOnHeadphone}|${uiState.effectiveEndpoint}|${uiState.connectedDeviceName}"
+                val notifKey = "${uiState.masterEnabled}|${uiState.bypassOnHeadphone}|${uiState.effectiveEndpoint}|${uiState.connectedDeviceName}|${uiState.rootNativeActive}"
                 if (notifKey != lastNotifKey) {
                     lastNotifKey = notifKey
                     updateNotification(uiState)
@@ -135,6 +147,9 @@ class DolbyAudioService : Service() {
             }
             ACTION_REBIND_DSP -> {
                 dspEngine.forceRebindAll()
+            }
+            ACTION_RECHECK_ROOT -> {
+                dspEngine.syncRootEngineAsync(forceRemount = false)
             }
             ACTION_SYNC_SESSION -> {
                 val sid = intent.getIntExtra(EXTRA_SESSION_ID, -1)
@@ -202,7 +217,8 @@ class DolbyAudioService : Service() {
         val title = when {
             !state.masterEnabled -> "音效引擎已暂停（原生直通）"
             !state.effectiveDspActive -> "耳机已自动直通原声"
-            else -> "iOS 27 原厂音效已开启 · iPhone 14"
+            state.rootNativeActive -> "iOS 27 原厂音效 · Root 原生 C++ 驱动"
+            else -> "iOS 27 原厂音效已开启 · 免 Root 引擎"
         }
 
         val subtitle = "${state.effectiveEndpoint.labelCn}（${state.connectedDeviceName}）"

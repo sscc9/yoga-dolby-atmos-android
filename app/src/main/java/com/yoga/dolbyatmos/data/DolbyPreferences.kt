@@ -2,6 +2,7 @@ package com.yoga.dolbyatmos.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.yoga.dolbyatmos.audio.RootEngineStatus
 import com.yoga.dolbyatmos.model.DolbyUiState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -82,6 +83,17 @@ object DolbyRepository {
                 activeSessionCount = sessionCount,
                 attachedSessionSummary = sessionSummary,
                 enhancedDumpEnabled = enhancedDumpEnabled
+            )
+        }
+    }
+
+    fun updateRootEngineStatus(status: RootEngineStatus) {
+        _state.update { prev ->
+            prev.copy(
+                rootNativeActive = status.isRootNativeActive,
+                rootShellGranted = status.rootShellGranted,
+                detectedRootManagerPkg = status.detectedRootManagerPkg,
+                detectedRootManagerName = status.detectedRootManagerName
             )
         }
     }

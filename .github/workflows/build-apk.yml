@@ -1,4 +1,4 @@
-﻿name: Build Signed APK
+name: Build Signed APK
 
 on:
   push:
@@ -53,21 +53,21 @@ jobs:
       - name: Prepare Dist Artifacts
         run: |
           mkdir -p output-apk
-          cp app/build/outputs/apk/release/app-release.apk output-apk/IOSCoreAudio-v1.3.7-PureIOS27-Release-Signed.apk
-          cp app/build/outputs/apk/debug/app-debug.apk output-apk/IOSCoreAudio-v1.3.7-PureIOS27-Debug.apk
+          cp app/build/outputs/apk/release/app-release.apk output-apk/IOSCoreAudio-v1.4.0-DualEngine-Release-Signed.apk
+          cp app/build/outputs/apk/debug/app-debug.apk output-apk/IOSCoreAudio-v1.4.0-DualEngine-Debug.apk
           ls -lh output-apk/
 
       - name: Upload Signed APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: IOSCoreAudio-APK-v1.3.7
+          name: IOSCoreAudio-APK-v1.4.0
           path: output-apk/*.apk
 
       - name: Create or Update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create v1.3.7 output-apk/*.apk \
-            --title "iOS 27 原厂外放音效纯粹定版 v1.3.7（去掉新视频开头静音台阶，消除B站开播卡断）" \
-            --notes "1. 最小修复：普通新会话（如点开 B 站、抖音新视频）直接按正常 -9.5dB 一步挂载生效，跳过不必要的 -65dB 70ms 静音和 -22dB 65ms 台阶，消除视频开头突兀的嚓/卡断感； 2. 软件启动时已有会话仍保留强退重开防爆音保护； 3. 音质参数与 v1.3.6 100% 一致。" \
-            || gh release upload v1.3.7 output-apk/*.apk --clobber
+          gh release create v1.4.0 output-apk/*.apk \
+            --title "iOS 27 原厂音效双引擎定版 v1.4.0（Root 原生 C++ 克制松弛版 + 免 Root 同步升级）" \
+            --notes "1. 双引擎自适应架构：检测到 Root 时自动在内存热挂载 48kHz/32-bit Float ARM64 NEON 原生 C++20 驱动（1536阶 2x2 AUXTC 真立体声脉冲核 + 6锚点克制松弛版动态，零改系统分区，免 Root 引擎自动避让防叠加）； 2. 无 Root 或重启未开临时 Root 时自动无缝切换至免 Root 引擎（同步升级 6 锚点反卷积高频去毛刺曲线与慢速松弛动态）。" \
+            || gh release upload v1.4.0 output-apk/*.apk --clobber

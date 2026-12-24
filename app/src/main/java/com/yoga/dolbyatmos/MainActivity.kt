@@ -86,6 +86,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         applyExcludeFromRecents(DolbyRepository.state.value.excludeFromRecents)
+        DolbyAudioService.recheckRoot(this)
         resumeRefreshTick.intValue++
     }
 
