@@ -1,4 +1,4 @@
-name: Build Signed APK
+﻿name: Build Signed APK
 
 on:
   push:
@@ -38,7 +38,7 @@ jobs:
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
             git add -f app/release-keystore.jks
-            git commit -m "chore: persist fixed release keystore so APK upgrades preserve ADB permissions [skip ci]"
+            git commit -m "chore: persist fixed release keystore [skip ci]"
             git push origin HEAD:main
           fi
 
@@ -53,21 +53,21 @@ jobs:
       - name: Prepare Dist Artifacts
         run: |
           mkdir -p output-apk
-          cp app/build/outputs/apk/release/app-release.apk output-apk/IOSCoreAudio-v1.4.0-DualEngine-Release-Signed.apk
-          cp app/build/outputs/apk/debug/app-debug.apk output-apk/IOSCoreAudio-v1.4.0-DualEngine-Debug.apk
+          cp app/build/outputs/apk/release/app-release.apk output-apk/IOSCoreAudio-v1.3.5-Final-Release-Signed.apk
+          cp app/build/outputs/apk/debug/app-debug.apk output-apk/IOSCoreAudio-v1.3.5-Final-Debug.apk
           ls -lh output-apk/
 
       - name: Upload Signed APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: IOSCoreAudio-APK-v1.4.0
+          name: IOSCoreAudio-APK-v1.3.5-Final
           path: output-apk/*.apk
 
       - name: Create or Update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create v1.4.0 output-apk/*.apk \
-            --title "iOS 27 原厂音效双引擎定版 v1.4.0（Root 原生 C++ 克制松弛版 + 免 Root 同步升级）" \
-            --notes "1. 双引擎自适应架构：检测到 Root 时自动在内存热挂载 48kHz/32-bit Float ARM64 NEON 原生 C++20 驱动（1536阶 2x2 AUXTC 真立体声脉冲核 + 6锚点克制松弛版动态，零改系统分区，免 Root 引擎自动避让防叠加）； 2. 无 Root 或重启未开临时 Root 时自动无缝切换至免 Root 引擎（同步升级 6 锚点反卷积高频去毛刺曲线与慢速松弛动态）。" \
-            || gh release upload v1.4.0 output-apk/*.apk --clobber
+          gh release create v1.3.5-Final output-apk/*.apk \
+            --title "iOS 27 原厂外放音效最终定版 v1.3.5-Final（纯净免ADB版）" \
+            --notes "基于 v1.3.5 原版制作：仅移除普通安装用不到的 ADB DUMP 权限、dumpsys 扫描/探针死代码与相关引导界面；全部 20 频段实测曲线、-9.5dB 无损余量、5 锚点等响度插值、20 段 MBC 与 Session 0 / 标准广播挂载逻辑与 v1.3.5 普通安装完全一致，零额外变数，直接安装即用。" \
+            || gh release upload v1.3.5-Final output-apk/*.apk --clobber

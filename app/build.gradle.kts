@@ -12,8 +12,8 @@ android {
         applicationId = "com.yoga.dolbyatmos"
         minSdk = 28
         targetSdk = 35
-        versionCode = 15
-        versionName = "1.4.0-DualEngine"
+        versionCode = 16
+        versionName = "1.3.5-Final"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -68,10 +68,6 @@ android {
     lint {
         abortOnError = false
         checkReleaseBuilds = false
-    }
-
-    androidResources {
-        noCompress += listOf("so", "ctl")
     }
 
     packaging {

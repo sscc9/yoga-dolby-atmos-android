@@ -2,7 +2,6 @@ package com.yoga.dolbyatmos.data
 
 import android.content.Context
 import android.content.SharedPreferences
-import com.yoga.dolbyatmos.audio.RootEngineStatus
 import com.yoga.dolbyatmos.model.DolbyUiState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -20,7 +19,6 @@ object DolbyRepository {
     val state: StateFlow<DolbyUiState> = _state.asStateFlow()
 
     private val broadcastSessions = ConcurrentHashMap<Int, String>()
-    private val dumpDetectedSessions = ConcurrentHashMap<Int, String>()
     private val _activeSessions = MutableStateFlow<Map<Int, String>>(emptyMap())
     val activeSessions: StateFlow<Map<Int, String>> = _activeSessions.asStateFlow()
 
@@ -41,7 +39,6 @@ object DolbyRepository {
     private fun rebuildMergedSessions() {
         val merged = LinkedHashMap<Int, String>()
         merged.putAll(broadcastSessions)
-        merged.putAll(dumpDetectedSessions)
         _activeSessions.value = merged
         _state.update { it.copy(activeSessionCount = merged.size) }
     }
@@ -59,21 +56,12 @@ object DolbyRepository {
         rebuildMergedSessions()
     }
 
-    fun updateDumpDetectedSessions(sessions: Map<Int, String>): Boolean {
-        if (dumpDetectedSessions == sessions) return false
-        dumpDetectedSessions.clear()
-        dumpDetectedSessions.putAll(sessions)
-        rebuildMergedSessions()
-        return true
-    }
-
     fun updateRuntimeHardwareStatus(
         detectedHeadphone: Boolean,
         deviceName: String,
         globalMixAttached: Boolean,
         sessionCount: Int,
-        sessionSummary: String,
-        enhancedDumpEnabled: Boolean = _state.value.enhancedDumpEnabled
+        sessionSummary: String
     ) {
         _state.update { prev ->
             prev.copy(
@@ -81,19 +69,7 @@ object DolbyRepository {
                 connectedDeviceName = deviceName,
                 globalMixAttached = globalMixAttached,
                 activeSessionCount = sessionCount,
-                attachedSessionSummary = sessionSummary,
-                enhancedDumpEnabled = enhancedDumpEnabled
-            )
-        }
-    }
-
-    fun updateRootEngineStatus(status: RootEngineStatus) {
-        _state.update { prev ->
-            prev.copy(
-                rootNativeActive = status.isRootNativeActive,
-                rootShellGranted = status.rootShellGranted,
-                detectedRootManagerPkg = status.detectedRootManagerPkg,
-                detectedRootManagerName = status.detectedRootManagerName
+                attachedSessionSummary = sessionSummary
             )
         }
     }
